@@ -1366,6 +1366,7 @@ def main() -> int:
     parser.add_argument("--initial-height", type=int, default=0)
     parser.add_argument("--auto-theme", action="store_true")
     parser.add_argument("--sync-dock", action="store_true")
+    parser.add_argument("--sync-kde-panel", action="store_true")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
 
@@ -1505,7 +1506,11 @@ def main() -> int:
                 try:
                     cur_sig = theme_mod.get_watch_signature()
                     if cur_sig != last_theme_sig:
-                        theme_mod.detect_and_write(state_dir, sync_dock=args.sync_dock)
+                        theme_mod.detect_and_write(
+                            state_dir,
+                            sync_dock=args.sync_dock,
+                            sync_kde=args.sync_kde_panel,
+                        )
                         last_theme_sig = theme_mod.get_watch_signature()
                 except Exception:
                     pass

@@ -62,6 +62,7 @@ local M = {
     show_media_when_idle = true,
     auto_theme = true,        -- Automatically match active DE panel/dock/theme colors
     sync_cinnamon_dock = true, -- Also keep mint-dock@hilyxx synced on theme change
+    sync_kde_panel = true,     -- Sync KDE Plasma panel color, opacity & borderless seam via overlay Plasma style
 
     -- Runtime state & auto-theme files written atomically by scripts/
     state_file = "/tmp/conky-rainmeteresque-sidebar/state.lua",

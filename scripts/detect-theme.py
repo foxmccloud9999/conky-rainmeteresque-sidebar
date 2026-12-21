@@ -15,12 +15,15 @@ from __future__ import annotations
 
 import argparse
 import colorsys
+import gzip
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
+import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -330,6 +333,11 @@ def detect_cinnamon() -> Optional[Dict[str, Any]]:
     }
 
 
+KDE_OVERLAY_THEME_ID = "conky-sidebar-seamless"
+KDE_OVERLAY_META_NAME = "conky-sidebar-meta.json"
+KDE_PAUSE_SENTINEL_NAME = "kde-panel-sync-paused"
+
+
 def _is_kde_desktop() -> bool:
     desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
     session = os.environ.get("XDG_SESSION_DESKTOP", "").lower()
@@ -340,6 +348,62 @@ def _is_kde_desktop() -> bool:
         or "plasma" in session
         or os.environ.get("KDE_FULL_SESSION", "").lower() == "true"
     )
+
+
+def _kde_config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+
+
+def _kde_data_home() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
+
+
+def _kde_cache_home() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
+
+
+def _kde_overlay_dir() -> Path:
+    return _kde_data_home() / "plasma" / "desktoptheme" / KDE_OVERLAY_THEME_ID
+
+
+def _read_kde_overlay_meta() -> Dict[str, Any]:
+    meta_path = _kde_overlay_dir() / KDE_OVERLAY_META_NAME
+    if not meta_path.is_file():
+        return {}
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _get_raw_kde_plasma_theme() -> Tuple[str, bool, str]:
+    """Return (effective_theme, has_user_plasmarc_theme, user_plasmarc_theme)."""
+    cfg_home = _kde_config_home()
+    user_ini = _parse_kde_ini(cfg_home / "plasmarc")
+    user_theme = (user_ini.get("Theme") or {}).get("name", "").strip()
+    has_user_theme = bool(user_theme)
+    merged_ini = _merge_kde_ini([cfg_home / "kdedefaults" / "plasmarc", cfg_home / "plasmarc"])
+    raw_theme = (merged_ini.get("Theme") or {}).get("name", "").strip()
+    return (raw_theme, has_user_theme, user_theme)
+
+
+def _resolve_kde_base_theme(raw_theme: str) -> str:
+    """Resolve the underlying Plasma theme, never returning the seamless overlay itself."""
+    if raw_theme == KDE_OVERLAY_THEME_ID:
+        meta_base = str(_read_kde_overlay_meta().get("base_theme") or "").strip()
+        if meta_base and meta_base != KDE_OVERLAY_THEME_ID:
+            return meta_base
+        overlay_ini = _parse_kde_ini(_kde_overlay_dir() / "plasmarc")
+        fallback = (overlay_ini.get("Settings") or {}).get("FallbackTheme", "").strip()
+        if fallback and fallback != KDE_OVERLAY_THEME_ID:
+            return fallback
+        defaults_ini = _parse_kde_ini(_kde_config_home() / "kdedefaults" / "plasmarc")
+        default_theme = (defaults_ini.get("Theme") or {}).get("name", "").strip()
+        if default_theme and default_theme != KDE_OVERLAY_THEME_ID:
+            return default_theme
+        return "default"
+    return raw_theme or "default"
 
 
 def _parse_kde_ini(path: Path) -> Dict[str, Dict[str, str]]:
@@ -454,7 +518,8 @@ def detect_kde() -> Optional[Dict[str, Any]]:
     plasma_ini = _merge_kde_ini(plasmarc_paths)
 
     scheme_name = (kde_ini.get("General") or {}).get("ColorScheme", "").strip()
-    plasma_theme = (plasma_ini.get("Theme") or {}).get("name", "").strip()
+    raw_plasma_theme = (plasma_ini.get("Theme") or {}).get("name", "").strip()
+    plasma_theme = _resolve_kde_base_theme(raw_plasma_theme)
 
     # Load base color scheme file if referenced, then overlay kdeglobals on top
     scheme_path = _find_kde_color_scheme(scheme_name)
@@ -541,19 +606,22 @@ DETECTORS: List[Callable[[], Optional[Dict[str, Any]]]] = [
 def get_watch_signature() -> str:
     """Cheap fingerprint of watched DE theme/panel/dock files for live updates."""
     if _is_kde_desktop():
-        cfg_home = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+        cfg_home = _kde_config_home()
         watched = [
             cfg_home / "kdeglobals",
             cfg_home / "kdedefaults" / "kdeglobals",
             cfg_home / "plasmarc",
             cfg_home / "kdedefaults" / "plasmarc",
         ]
-        plasma_ini = _merge_kde_ini([cfg_home / "kdedefaults" / "plasmarc", cfg_home / "plasmarc"])
-        plasma_theme = (plasma_ini.get("Theme") or {}).get("name", "").strip()
-        pcolors = _find_kde_plasma_theme_colors(plasma_theme)
+        raw_theme, _, _ = _get_raw_kde_plasma_theme()
+        base_theme = _resolve_kde_base_theme(raw_theme)
+        pcolors = _find_kde_plasma_theme_colors(base_theme)
         if pcolors:
             watched.append(pcolors)
-        parts = [os.environ.get("XDG_CURRENT_DESKTOP", ""), plasma_theme]
+        local_cfg = Path(__file__).resolve().parent.parent / "local_config.lua"
+        if local_cfg.is_file():
+            watched.append(local_cfg)
+        parts = [os.environ.get("XDG_CURRENT_DESKTOP", ""), raw_theme, base_theme]
         for p in watched:
             try:
                 st = p.stat()
@@ -781,12 +849,360 @@ def sync_cinnamon_dock(colors: Dict[str, List[float]]) -> bool:
     return changed
 
 
-def detect_and_write(state_dir: Path, sync_dock: bool = False) -> Optional[Dict[str, Any]]:
+def _read_local_panel_bg_override(project_dir: Optional[Path] = None) -> Optional[List[float]]:
+    """Read colors.panel_bg override from local_config.lua if present."""
+    root = project_dir or Path(__file__).resolve().parent.parent
+    local_cfg = root / "local_config.lua"
+    if not local_cfg.is_file():
+        return None
+    try:
+        text = local_cfg.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    m = re.search(r"panel_bg\s*=\s*\{([^}]+)\}", text)
+    if not m:
+        return None
+    nums = re.findall(r"[0-9]*\.?[0-9]+", m.group(1))
+    if len(nums) < 3:
+        return None
+    try:
+        r = clamp01(float(nums[0]))
+        g = clamp01(float(nums[1]))
+        b = clamp01(float(nums[2]))
+        a = clamp01(float(nums[3])) if len(nums) >= 4 else 1.0
+        return [r, g, b, a]
+    except ValueError:
+        return None
+
+
+def _find_kde_panel_svg_source(base_theme: str) -> Optional[Path]:
+    xdg_data = _kde_data_home()
+    theme_roots: List[Path] = []
+    if base_theme and base_theme not in ("default", KDE_OVERLAY_THEME_ID):
+        theme_roots.extend(
+            [
+                xdg_data / "plasma" / "desktoptheme" / base_theme,
+                Path("/usr/share/plasma/desktoptheme") / base_theme,
+                Path("/usr/local/share/plasma/desktoptheme") / base_theme,
+            ]
+        )
+    theme_roots.extend(
+        [
+            Path("/usr/share/plasma/desktoptheme/default"),
+            Path("/usr/local/share/plasma/desktoptheme/default"),
+        ]
+    )
+    rel_candidates = (
+        "translucent/widgets/panel-background.svgz",
+        "translucent/widgets/panel-background.svg",
+        "widgets/panel-background.svgz",
+        "widgets/panel-background.svg",
+    )
+    for root in theme_roots:
+        for rel in rel_candidates:
+            cand = root / rel
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _build_seamless_panel_svgz(src_path: Path, hex_color: str, alpha: float) -> bytes:
+    """Transform a Plasma panel-background SVG(Z) into a flat, shadowless, borderless fill."""
+    raw_bytes = src_path.read_bytes()
+    if src_path.suffix.lower() == ".svgz" or raw_bytes[:2] == b"\x1f\x8b":
+        svg_text = gzip.decompress(raw_bytes).decode("utf-8")
+    else:
+        svg_text = raw_bytes.decode("utf-8")
+
+    ET.register_namespace("", "http://www.w3.org/2000/svg")
+    ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+    ET.register_namespace("inkscape", "http://www.inkscape.org/namespaces/inkscape")
+    ET.register_namespace("sodipodi", "http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd")
+    ET.register_namespace("svg", "http://www.w3.org/2000/svg")
+
+    root = ET.fromstring(svg_text)
+
+    def _local_tag(elem: ET.Element) -> str:
+        return elem.tag.split("}", 1)[-1] if "}" in elem.tag else elem.tag
+
+    # Remove all drop shadow elements and shadow-hint-* margins
+    for parent in list(root.iter()):
+        for child in list(parent):
+            cid = child.attrib.get("id", "")
+            if cid.startswith("shadow-"):
+                parent.remove(child)
+
+    edge_ids = {"top", "bottom", "left", "right"}
+    patch_ids = {
+        "center",
+        "top",
+        "bottom",
+        "left",
+        "right",
+        "topleft",
+        "topright",
+        "bottomleft",
+        "bottomright",
+    }
+    shape_tags = {"rect", "path", "polygon", "circle", "ellipse"}
+    edge_shape_tags = {"rect", "path", "polygon"}
+    new_style = f"fill:{hex_color};fill-opacity:{clamp01(alpha):.4f};opacity:1;stroke:none"
+
+    for elem in root.iter():
+        eid = elem.attrib.get("id", "")
+        if eid in edge_ids:
+            direct_shapes = [ch for ch in list(elem) if _local_tag(ch) in edge_shape_tags]
+            if any(_local_tag(ch) == "rect" for ch in direct_shapes):
+                for ch in direct_shapes:
+                    if _local_tag(ch) != "rect":
+                        elem.remove(ch)
+
+        if eid in patch_ids:
+            targets = [elem] if _local_tag(elem) in shape_tags else []
+            targets.extend(desc for desc in elem.iter() if desc is not elem and _local_tag(desc) in shape_tags)
+            for tgt in targets:
+                for attr in ("class", "fill", "fill-opacity", "opacity", "stroke", "stroke-opacity"):
+                    tgt.attrib.pop(attr, None)
+                tgt.set("style", new_style)
+
+    xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    return gzip.compress(xml_bytes, mtime=0)
+
+
+def _clear_kde_theme_cache(theme_id: str) -> None:
+    cache_home = _kde_cache_home()
+    if not cache_home.is_dir():
+        return
+    for pattern in (f"plasma_theme_{theme_id}*", f"plasma-svgelements-{theme_id}*"):
+        for p in cache_home.glob(pattern):
+            try:
+                if p.is_file() or p.is_symlink():
+                    p.unlink()
+            except OSError:
+                pass
+
+
+def _apply_kde_desktop_theme(theme_id: str, force_toggle_via: Optional[str] = None) -> bool:
+    tool = shutil.which("plasma-apply-desktoptheme")
+    if tool:
+        try:
+            if force_toggle_via:
+                toggle_target = force_toggle_via if force_toggle_via != theme_id else "default"
+                res_t = subprocess.run(
+                    [tool, toggle_target],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                    check=False,
+                )
+                if res_t.returncode != 0 and toggle_target != "default":
+                    subprocess.run(
+                        [tool, "default"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5.0,
+                        check=False,
+                    )
+                time.sleep(0.35)
+            res = subprocess.run(
+                [tool, theme_id],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True
+        except Exception:
+            pass
+
+    kwrite = shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5")
+    if kwrite:
+        try:
+            res = subprocess.run(
+                [kwrite, "--file", "plasmarc", "--group", "Theme", "--key", "name", theme_id],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            return res.returncode == 0
+        except Exception:
+            pass
+    return False
+
+
+def sync_kde_panel(
+    colors: Dict[str, List[float]],
+    state_dir: Optional[Path] = None,
+    project_dir: Optional[Path] = None,
+    ignore_pause: bool = False,
+) -> bool:
+    """Create/update a reversible Plasma desktoptheme overlay matching Conky panel_bg."""
+    if not _is_kde_desktop():
+        return False
+    if not ignore_pause and state_dir and (state_dir / KDE_PAUSE_SENTINEL_NAME).is_file():
+        return False
+
+    target_bg = _read_local_panel_bg_override(project_dir) or colors.get("panel_bg")
+    if not target_bg:
+        return False
+
+    r, g, b, a = _rgba_to_255(target_bg)
+    hex_color = f"#{r:02x}{g:02x}{b:02x}"
+
+    raw_theme, has_user_theme, user_theme = _get_raw_kde_plasma_theme()
+    base_theme = _resolve_kde_base_theme(raw_theme)
+    src_svg = _find_kde_panel_svg_source(base_theme)
+    if not src_svg:
+        return False
+
+    overlay_dir = _kde_overlay_dir()
+    already_active = raw_theme == KDE_OVERLAY_THEME_ID
+    existing_meta = _read_kde_overlay_meta() if already_active else {}
+    had_user_plasmarc_theme = (
+        bool(existing_meta.get("had_user_plasmarc_theme", has_user_theme))
+        if already_active
+        else has_user_theme
+    )
+    user_plasmarc_theme = (
+        str(existing_meta.get("user_plasmarc_theme", user_theme))
+        if already_active
+        else user_theme
+    )
+
+    metadata_json = json.dumps(
+        {
+            "KPlugin": {
+                "Category": "Plasma Style",
+                "Description": "Seamless borderless Plasma panel overlay generated by conky-rainmeteresque-sidebar",
+                "EnabledByDefault": True,
+                "Id": KDE_OVERLAY_THEME_ID,
+                "License": "GPL-2.0+",
+                "Name": "Conky Sidebar Seamless",
+                "Version": "1.0",
+            },
+            "X-Plasma-API": "5.0",
+        },
+        indent=2,
+        sort_keys=True,
+    ) + "\n"
+
+    plasmarc_text = (
+        "[Settings]\n"
+        f"FallbackTheme={base_theme}\n"
+        "\n"
+        "[AdaptiveTransparency]\n"
+        "enabled=false\n"
+        "\n"
+        "[BlurBehindEffect]\n"
+        "enabled=false\n"
+        "\n"
+        "[ContrastEffect]\n"
+        "enabled=false\n"
+    )
+
+    meta_json = json.dumps(
+        {
+            "base_theme": base_theme,
+            "had_user_plasmarc_theme": had_user_plasmarc_theme,
+            "panel_bg_alpha": round(a, 4),
+            "panel_bg_hex": hex_color,
+            "user_plasmarc_theme": user_plasmarc_theme,
+        },
+        indent=2,
+        sort_keys=True,
+    ) + "\n"
+
+    translucent_svgz = _build_seamless_panel_svgz(src_svg, hex_color, a)
+    opaque_svgz = _build_seamless_panel_svgz(src_svg, hex_color, 1.0)
+
+    file_map: Dict[str, bytes] = {
+        "metadata.json": metadata_json.encode("utf-8"),
+        "plasmarc": plasmarc_text.encode("utf-8"),
+        "widgets/panel-background.svgz": translucent_svgz,
+        "translucent/widgets/panel-background.svgz": translucent_svgz,
+        "solid/widgets/panel-background.svgz": translucent_svgz,
+        "opaque/widgets/panel-background.svgz": opaque_svgz,
+        KDE_OVERLAY_META_NAME: meta_json.encode("utf-8"),
+    }
+
+    base_colors_path = _find_kde_plasma_theme_colors(base_theme)
+    if base_colors_path:
+        try:
+            file_map["colors"] = base_colors_path.read_bytes()
+        except OSError:
+            pass
+
+    files_changed = False
+    for rel, content in file_map.items():
+        dest = overlay_dir / rel
+        if dest.is_file():
+            try:
+                if dest.read_bytes() == content:
+                    continue
+            except OSError:
+                pass
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content)
+        files_changed = True
+
+    if not base_colors_path:
+        stale_colors = overlay_dir / "colors"
+        if stale_colors.is_file():
+            try:
+                stale_colors.unlink()
+                files_changed = True
+            except OSError:
+                pass
+
+    if not files_changed and already_active:
+        return False
+
+    _clear_kde_theme_cache(KDE_OVERLAY_THEME_ID)
+    _apply_kde_desktop_theme(
+        KDE_OVERLAY_THEME_ID,
+        force_toggle_via=(base_theme if already_active else None),
+    )
+    return True
+
+
+def restore_kde_panel(state_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Pause KDE panel sync, restore the original Plasma style, and remove the overlay."""
+    if state_dir:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / KDE_PAUSE_SENTINEL_NAME).write_text("paused\n", encoding="utf-8")
+
+    meta = _read_kde_overlay_meta()
+    restore_theme = str(meta.get("base_theme") or "").strip()
+    if not restore_theme or restore_theme == KDE_OVERLAY_THEME_ID:
+        restore_theme = _resolve_kde_base_theme(KDE_OVERLAY_THEME_ID)
+
+    _clear_kde_theme_cache(KDE_OVERLAY_THEME_ID)
+    _clear_kde_theme_cache(restore_theme)
+    _apply_kde_desktop_theme(restore_theme)
+
+    overlay_dir = _kde_overlay_dir()
+    removed = False
+    if overlay_dir.exists():
+        shutil.rmtree(overlay_dir, ignore_errors=True)
+        removed = not overlay_dir.exists()
+
+    return {"restored_theme": restore_theme, "removed_overlay": removed}
+
+
+def detect_and_write(
+    state_dir: Path,
+    sync_dock: bool = False,
+    sync_kde: bool = False,
+) -> Optional[Dict[str, Any]]:
     payload = detect_theme()
     final_path = state_dir / "theme.lua"
     if payload:
         write_theme_lua(state_dir, payload)
-        if sync_dock and not _is_kde_desktop() and not str(payload.get("source", "")).startswith("kde"):
+        if sync_kde and _is_kde_desktop():
+            sync_kde_panel(payload["colors"], state_dir=state_dir)
+        elif sync_dock and not _is_kde_desktop() and not str(payload.get("source", "")).startswith("kde"):
             sync_cinnamon_panel(payload["colors"])
             sync_cinnamon_dock(payload["colors"])
         return payload
@@ -802,10 +1218,25 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Detect active DE panel/theme colors for Conky")
     parser.add_argument("--state-dir", default="/tmp/conky-rainmeteresque-sidebar")
     parser.add_argument("--sync-dock", action="store_true")
+    parser.add_argument("--sync-kde-panel", action="store_true")
+    parser.add_argument("--restore-kde-panel", action="store_true")
     parser.add_argument("--print", dest="print_json", action="store_true")
     args = parser.parse_args()
 
-    payload = detect_and_write(Path(args.state_dir), sync_dock=args.sync_dock)
+    state_dir = Path(args.state_dir)
+    if args.restore_kde_panel:
+        result = restore_kde_panel(state_dir)
+        if args.print_json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Restored Plasma theme: {result['restored_theme']}")
+        return 0
+
+    payload = detect_and_write(
+        state_dir,
+        sync_dock=args.sync_dock,
+        sync_kde=args.sync_kde_panel,
+    )
     if args.print_json:
         print(json.dumps(payload or {"source": None, "colors": {}}, indent=2))
     return 0

@@ -12,7 +12,7 @@ A modular, Cairo-rendered Conky desktop sidebar inspired by clean Rainmeter skin
 - **Network:** Live download/upload speeds (`/proc/net/dev`), ping latency, dual-stack local IPv4/IPv6, and cached external IPv4/IPv6.
 - **Now Playing:** MPRIS2 D-Bus integration (Spotify, browsers, VLC, etc.) with cached album art, truncated title/artist, duration, and progress bar.
 - **Weather & 7-Day Forecast:** IP-geolocation + US **National Weather Service** (`api.weather.gov`) station observations, 7-day forecast with iOS-style range bars, and severity-sorted active weather advisories (hidden when none are active; automatic Open-Meteo fallback outside the US).
-- **Dynamic Theme Matching (`auto_theme = true`, `sync_cinnamon_dock = true`):** Automatically reads your active panel/dock backdrop and theme accent at startup via `scripts/detect-theme.py` (and watches for live changes every 3s), supporting **KDE Plasma 5/6** (`kdeglobals`, `plasmarc`, and active Plasma desktop themes) and **Cinnamon** (also syncing `mint-dock@hilyxx` on Cinnamon; `local_config.lua` overrides take precedence). Built with a pluggable detector list ready for future GNOME/COSMIC backends.
+- **Dynamic Theme Matching (`auto_theme = true`, `sync_cinnamon_dock = true`, `sync_kde_panel = true`):** Automatically reads your active panel/dock backdrop and theme accent at startup via `scripts/detect-theme.py` (and watches for live changes every 3s), supporting **KDE Plasma 5/6** (`kdeglobals`, `plasmarc`, and active Plasma desktop themes, with a reversible `conky-sidebar-seamless` panel overlay matching exact color/transparency without blur, shadows, or 1px borders) and **Cinnamon** (also syncing `mint-dock@hilyxx` on Cinnamon; `local_config.lua` overrides take precedence). Built with a pluggable detector list ready for future GNOME/COSMIC backends.
 - *(Optional built-in widgets also available in `lua/widgets.lua`: `trash`, `volume`)*
 
 ## Requirements
@@ -35,7 +35,7 @@ A modular, Cairo-rendered Conky desktop sidebar inspired by clean Rainmeter skin
 
 Edit `config.lua` (or create an untracked `local_config.lua` returning a partial override table) to customize:
 
-- **Automatic panel/theme color matching** (`auto_theme = true`, `sync_cinnamon_dock = true`)
+- **Automatic panel/theme color matching** (`auto_theme = true`, `sync_cinnamon_dock = true`, `sync_kde_panel = true`)
 - **Sidebar width, padding, and colors** (`colors.panel_bg`, `colors.accent`, etc. in `local_config.lua` override `auto_theme`)
 - **Widget order / visibility** (`widgets = { "clock", "cpu", ... }`)
 - **Extra / NAS mounts** (`extra_mounts = { "/mnt/media" }`)
@@ -49,12 +49,23 @@ Edit `config.lua` (or create an untracked `local_config.lua` returning a partial
 
 ### Desktop Environment Notes (KDE Plasma & Cinnamon)
 
-- **KDE Plasma (Wayland & X11):** On Plasma Wayland with Conky 1.27+ (supporting `wlr-layer-shell` and `conky_surface()`), `start.sh` automatically selects native Wayland (`output_backend = 'wayland'`, `own_window_type = 'desktop'`) pinned to your primary `kscreen-doctor` output with crisp fractional HiDPI scaling. On Plasma X11 (or older Conky 1.22), it falls back to X11/XWayland and automatically offsets `gap_y`/`gap_x` for top/right Plasma panels. Panel heights are read from `~/.config/plasma-org.kde.plasma.desktop-appletsrc` and `~/.config/plasmashellrc`, and colors live-sync from `~/.config/kdeglobals` and `~/.config/plasmarc`.
+- **KDE Plasma (Wayland & X11):** On Plasma Wayland with Conky 1.27+ (supporting `wlr-layer-shell` and `conky_surface()`), `start.sh` automatically selects native Wayland (`output_backend = 'wayland'`, `own_window_type = 'desktop'`) pinned to your primary `kscreen-doctor` output with crisp fractional HiDPI scaling. On Plasma X11 (or older Conky 1.22), it falls back to X11/XWayland and automatically offsets `gap_y`/`gap_x` for top/right Plasma panels. Panel heights are read from `~/.config/plasma-org.kde.plasma.desktop-appletsrc` and `~/.config/plasmashellrc`, and colors live-sync from `~/.config/kdeglobals` and `~/.config/plasmarc`. With `sync_kde_panel = true`, a reversible user-level Plasma style overlay (`conky-sidebar-seamless`) matches the panel's exact color and opacity with blur, contrast, drop shadows, and 1px edge highlights disabled for a seamless transition.
 - **Cinnamon (X11 & Wayland):** Cinnamon's Muffin compositor does not implement `wlr-layer-shell`, so `start.sh` automatically runs Conky through X11/XWayland (`out_to_x = true`, `out_to_wayland = false`, `own_window_type = 'normal'`) with ARGB transparency and existing `transparent-panels@germanfr` / `mint-dock@hilyxx` integration.
 
 ### Dynamic Resolution Resizing (Sunshine / Monitor Changes)
 
 The background collector polls `kscreen-doctor -o` (on KDE Plasma) or `xrandr --current` every 3 seconds (debounced across 2 consecutive readings). When your display resolution or scaling changes — such as connecting or disconnecting via Sunshine/Moonlight — it automatically runs `./start.sh --fast` to resize Conky around active panels/docks, and the Lua layout switches to compact (`< 1060px`) or ultra-compact (`< 900px`) vertical spacing.
+
+### Matching KDE Plasma Panel
+
+With `sync_kde_panel = true` (default), `start.sh` automatically generates and applies a reversible Plasma style overlay at `~/.local/share/plasma/desktoptheme/conky-sidebar-seamless/` that inherits your current Plasma theme while removing panel blur, shadows, and 1px edge borders and matching Conky's exact `panel_bg` color and opacity. You can also manage it manually:
+
+```bash
+./scripts/sync-kde-theme.sh --apply    # Generate/update & apply seamless panel overlay
+./scripts/sync-kde-theme.sh --restore  # Restore original Plasma style & remove overlay
+```
+
+To keep the overlay disabled across restarts, set `sync_kde_panel = false` in `local_config.lua`.
 
 ### Matching Cinnamon Panel & Mint Dock
 

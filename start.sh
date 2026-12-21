@@ -449,6 +449,7 @@ MAX_DRIVES="$(read_lua_opt max_drives 4)"
 EXTRA_MOUNTS="$(read_lua_list extra_mounts)"
 AUTO_THEME="$(read_lua_opt auto_theme true)"
 SYNC_DOCK="$(read_lua_opt sync_cinnamon_dock true)"
+SYNC_KDE_PANEL="$(read_lua_opt sync_kde_panel true)"
 
 COLLECTOR_ARGS=(
     --state-dir "$STATE_DIR"
@@ -469,7 +470,11 @@ fi
 if [[ "$AUTO_THEME" == "true" ]]; then
     DETECT_ARGS=(--state-dir "$STATE_DIR")
     COLLECTOR_ARGS+=(--auto-theme)
-    if [[ "$SYNC_DOCK" == "true" && "$IS_KDE" -eq 0 ]]; then
+    if [[ "$IS_KDE" -eq 1 && "$SYNC_KDE_PANEL" == "true" ]]; then
+        rm -f "$STATE_DIR/kde-panel-sync-paused"
+        DETECT_ARGS+=(--sync-kde-panel)
+        COLLECTOR_ARGS+=(--sync-kde-panel)
+    elif [[ "$SYNC_DOCK" == "true" && "$IS_KDE" -eq 0 ]]; then
         DETECT_ARGS+=(--sync-dock)
         COLLECTOR_ARGS+=(--sync-dock)
     fi
