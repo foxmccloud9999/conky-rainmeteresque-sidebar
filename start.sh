@@ -37,7 +37,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$FAST" -eq 1 ]]; then
-    unset CONKY_SIDEBAR_HEIGHT CONKY_XINERAMA_HEAD || true
+    unset CONKY_SIDEBAR_HEIGHT CONKY_XINERAMA_HEAD CONKY_GAP_X CONKY_GAP_Y CONKY_WAYLAND_OUTPUT || true
     MANUAL_HEIGHT=0
 fi
 
@@ -48,102 +48,349 @@ fi
 "$SCRIPT_DIR/stop.sh"
 mkdir -p "$STATE_DIR"
 
-# Detect primary monitor height minus active horizontal Cinnamon panels & Mint Dock
-detect_height() {
-    if [[ -n "${CONKY_SIDEBAR_HEIGHT:-}" ]]; then
-        echo "$CONKY_SIDEBAR_HEIGHT"
-        return
-    fi
-    local h=""
-    if command -v xrandr >/dev/null 2>&1; then
-        h="$(xrandr --current 2>/dev/null | awk '/ connected primary/{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+x[0-9]+\+/){split($i,a,"[x+]"); print a[2]; exit}}')"
-        if [[ -z "$h" ]]; then
-            h="$(xrandr --current 2>/dev/null | awk '/ connected/{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+x[0-9]+\+/){split($i,a,"[x+]"); print a[2]; exit}}')"
-        fi
-    fi
+DESKTOP_LOWER="$(printf '%s %s' "${XDG_CURRENT_DESKTOP:-}" "${XDG_SESSION_DESKTOP:-}" | tr '[:upper:]' '[:lower:]')"
+IS_KDE=0
+IS_CINNAMON=0
+if [[ "$DESKTOP_LOWER" == *kde* || "$DESKTOP_LOWER" == *plasma* || "${KDE_FULL_SESSION:-}" == "true" ]]; then
+    IS_KDE=1
+elif [[ "$DESKTOP_LOWER" == *cinnamon* ]]; then
+    IS_CINNAMON=1
+fi
 
-    local reserved_h="40"
-    if command -v gsettings >/dev/null 2>&1; then
-        local detected_reserved_h
-        detected_reserved_h="$(python3 - <<'PY'
-import ast, json, os, subprocess
+# Probe Conky capabilities (modern Conky 1.27+ with --doctor & native Wayland wlr-layer-shell
+# vs legacy Conky 1.22..1.26 using X11/XWayland).
+CONKY_MODERN_CONFIG="${CONKY_MODERN_CONFIG:-}"
+CONKY_OUTPUT_BACKEND="${CONKY_OUTPUT_BACKEND:-}"
+CONKY_WINDOW_TYPE="${CONKY_WINDOW_TYPE:-}"
+
+if [[ -z "$CONKY_MODERN_CONFIG" || -z "$CONKY_OUTPUT_BACKEND" ]]; then
+    DOCTOR_OUT="$(conky --doctor 2>/dev/null || true)"
+    if [[ "$DOCTOR_OUT" == *"planned_backends="* || "$DOCTOR_OUT" == *"build.wayland="* ]]; then
+        : "${CONKY_MODERN_CONFIG:=1}"
+        if [[ -z "$CONKY_OUTPUT_BACKEND" ]]; then
+            if [[ "$IS_CINNAMON" -eq 0 && "$DOCTOR_OUT" == *"session=wayland"* && "$DOCTOR_OUT" == *"wayland.layer_shell=yes"* ]]; then
+                CONKY_OUTPUT_BACKEND="wayland"
+            else
+                CONKY_OUTPUT_BACKEND="x11"
+            fi
+        fi
+    else
+        : "${CONKY_MODERN_CONFIG:=0}"
+        : "${CONKY_OUTPUT_BACKEND:=x11}"
+    fi
+fi
+
+if [[ -z "$CONKY_WINDOW_TYPE" ]]; then
+    if [[ "$CONKY_OUTPUT_BACKEND" == "wayland" ]]; then
+        CONKY_WINDOW_TYPE="desktop"
+    else
+        CONKY_WINDOW_TYPE="normal"
+    fi
+fi
+
+# Detect primary monitor dimensions, output name / Xinerama head, and panel margins
+# for both KDE Plasma (5/6, Wayland & X11) and Cinnamon (X11 & Wayland/XWayland).
+detect_geometry() {
+    python3 - "$IS_KDE" "$CONKY_OUTPUT_BACKEND" <<'PY'
+import ast
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
-panel_total = 0
-try:
-    en = ast.literal_eval(subprocess.check_output(["gsettings", "get", "org.cinnamon", "panels-enabled"], text=True).strip())
-    ht = ast.literal_eval(subprocess.check_output(["gsettings", "get", "org.cinnamon", "panels-height"], text=True).strip())
-    heights = {}
-    for item in ht:
-        pid, val = str(item).split(":", 1)
-        heights[pid] = int(val)
-    for item in en:
-        parts = str(item).split(":")
-        if len(parts) >= 3 and parts[1] == "0" and parts[2] in ("top", "bottom"):
-            panel_total += heights.get(parts[0], 0)
-except Exception:
-    panel_total = 40
-if panel_total <= 0:
-    panel_total = 40
+is_kde = sys.argv[1] == "1"
+backend = sys.argv[2]
 
-dock_h = 0
-try:
-    ext = ast.literal_eval(subprocess.check_output(["gsettings", "get", "org.cinnamon", "enabled-extensions"], text=True).strip())
-    dock_cfg = Path.home() / ".config/cinnamon/spices/mint-dock@hilyxx/mint-dock@hilyxx.json"
-    if "mint-dock@hilyxx" in ext and dock_cfg.is_file():
-        data = json.loads(dock_cfg.read_text(encoding="utf-8"))
-        pos = (data.get("dock-position") or {}).get("value", "left")
-        if pos in ("top", "bottom"):
-            icon_size = int((data.get("icon-size") or {}).get("value", 50))
-            full_width = bool((data.get("full-width") or {}).get("value", False))
-            dock_css = Path.home() / ".local/share/cinnamon/extensions/mint-dock@hilyxx/stylesheet.css"
-            seamless_dock = (
-                full_width
-                and dock_css.is_file()
-                and "border-width: 0px;" in dock_css.read_text(encoding="utf-8", errors="ignore")
+
+def run_out(cmd, timeout=2.0):
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return res.returncode, res.stdout
+    except Exception:
+        return 1, ""
+
+
+def parse_kde_ini(path: Path):
+    sections = {}
+    if not path.is_file():
+        return sections
+    cur = ""
+    try:
+        for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("[") and "]" in line:
+                cur = re.sub(r"\[\$[a-zA-Z]+\]$", "", line[1 : line.rfind("]")]).strip()
+                sections.setdefault(cur, {})
+                continue
+            if "=" in line:
+                k, v = line.split("=", 1)
+                k = re.sub(r"\[\$[a-zA-Z]+\]$", "", k).strip()
+                sections.setdefault(cur, {})[k] = v.strip()
+    except OSError:
+        pass
+    return sections
+
+
+def detect_kscreen():
+    if not shutil.which("kscreen-doctor"):
+        return None, None, ""
+    rc, out = run_out(["kscreen-doctor", "-o"], timeout=2.5)
+    if rc != 0 or not out:
+        return None, None, ""
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", out)
+    best = None  # (priority, w, h, name)
+    cur_name = ""
+    cur_enabled = False
+    cur_connected = False
+    cur_prio = 999
+    cur_w = None
+    cur_h = None
+
+    def flush():
+        nonlocal best
+        if cur_enabled and cur_connected and cur_w and cur_h and cur_w > 200 and cur_h > 200:
+            if best is None or cur_prio < best[0]:
+                best = (cur_prio, cur_w, cur_h, cur_name)
+
+    for raw in clean.splitlines():
+        line = raw.strip()
+        if line.startswith("Output:"):
+            flush()
+            parts = line.split()
+            cur_name = parts[2] if len(parts) >= 3 else ""
+            cur_enabled = False
+            cur_connected = False
+            cur_prio = 999
+            cur_w = None
+            cur_h = None
+            continue
+        if line == "enabled":
+            cur_enabled = True
+        elif line == "connected":
+            cur_connected = True
+        elif line.startswith("priority"):
+            m = re.search(r"priority\s+(\d+)", line)
+            if m:
+                cur_prio = int(m.group(1))
+        elif line.startswith("Geometry:"):
+            m = re.search(r"(\d+)x(\d+)", line)
+            if m:
+                cur_w, cur_h = int(m.group(1)), int(m.group(2))
+    flush()
+    if best:
+        return best[1], best[2], best[3]
+    return None, None, ""
+
+
+def detect_xrandr():
+    w, h, head = None, None, 0
+    if not shutil.which("xrandr"):
+        return w, h, head
+    rc, out = run_out(["xrandr", "--current"], timeout=2.0)
+    if rc == 0 and out:
+        fallback = None
+        for line in out.splitlines():
+            if " connected " not in line:
+                continue
+            m = re.search(r"\b(\d+)x(\d+)\+\d+\+\d+", line)
+            if not m:
+                continue
+            cw, ch = int(m.group(1)), int(m.group(2))
+            if cw <= 200 or ch <= 200:
+                continue
+            if " primary " in line:
+                w, h = cw, ch
+                break
+            if fallback is None:
+                fallback = (cw, ch)
+        if w is None and fallback is not None:
+            w, h = fallback
+
+    rc_m, out_m = run_out(["xrandr", "--listmonitors"], timeout=2.0)
+    if rc_m == 0 and out_m:
+        for line in out_m.splitlines():
+            if "*+" in line or "+*" in line:
+                tok = line.strip().split()[0].rstrip(":")
+                if tok.isdigit():
+                    head = int(tok)
+                    break
+    return w, h, head
+
+
+screen_w, screen_h, wayland_out, primary_head = None, None, "", 0
+if is_kde:
+    screen_w, screen_h, wayland_out = detect_kscreen()
+    xr_w, xr_h, primary_head = detect_xrandr()
+    if screen_w is None:
+        screen_w, screen_h = xr_w, xr_h
+else:
+    screen_w, screen_h, primary_head = detect_xrandr()
+
+top_reserved = 0
+bottom_reserved = 0
+right_reserved = 0
+
+if is_kde:
+    cfg_home = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    applets = parse_kde_ini(cfg_home / "plasma-org.kde.plasma.desktop-appletsrc")
+    shellrc = parse_kde_ini(cfg_home / "plasmashellrc")
+
+    panel_re = re.compile(r"^Containments\]\[(\d+)$")
+    for sec, kv in applets.items():
+        m = panel_re.match(sec)
+        if not m:
+            continue
+        if kv.get("plugin") != "org.kde.panel":
+            continue
+        last_screen = kv.get("lastScreen", "0").strip()
+        if last_screen not in ("", "0"):
+            continue
+        pid = m.group(1)
+        location = kv.get("location", "").strip()
+        view_sec = shellrc.get(f"PlasmaViews][Panel {pid}", {})
+        # panelVisibility: 0 = Always Visible (default); 1 = Auto Hide; 2 = Dodge; 3 = Windows Go Below
+        vis = view_sec.get("panelVisibility", "0").strip()
+        if vis not in ("", "0"):
+            continue
+
+        # Look for resolution-specific thickness override, then Defaults, else Plasma 6 default (44)
+        thickness = None
+        if location in ("3", "4") and screen_w:
+            t_raw = (shellrc.get(f"PlasmaViews][Panel {pid}][Horizontal{screen_w}", {})).get("thickness")
+            if t_raw and t_raw.isdigit():
+                thickness = int(t_raw)
+        elif location in ("5", "6") and screen_h:
+            t_raw = (shellrc.get(f"PlasmaViews][Panel {pid}][Vertical{screen_h}", {})).get("thickness")
+            if t_raw and t_raw.isdigit():
+                thickness = int(t_raw)
+        if thickness is None:
+            t_raw = (shellrc.get(f"PlasmaViews][Panel {pid}][Defaults", {})).get("thickness")
+            if t_raw and t_raw.isdigit():
+                thickness = int(t_raw)
+        if thickness is None:
+            thickness = 44
+
+        if location == "3":
+            top_reserved += thickness
+        elif location == "4":
+            bottom_reserved += thickness
+        elif location == "6":
+            right_reserved += thickness
+else:
+    # Cinnamon panel & Mint Dock detection
+    panel_total = 0
+    if shutil.which("gsettings"):
+        try:
+            en = ast.literal_eval(
+                subprocess.check_output(
+                    ["gsettings", "get", "org.cinnamon", "panels-enabled"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                ).strip()
             )
-            border_pad = 30 if seamless_dock else 32
-            dock_h = icon_size + border_pad + (0 if full_width else 10)
-except Exception:
+            ht = ast.literal_eval(
+                subprocess.check_output(
+                    ["gsettings", "get", "org.cinnamon", "panels-height"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                ).strip()
+            )
+            heights = {}
+            for item in ht:
+                pid, val = str(item).split(":", 1)
+                heights[pid] = int(val)
+            for item in en:
+                parts = str(item).split(":")
+                if len(parts) >= 3 and parts[1] == "0" and parts[2] in ("top", "bottom"):
+                    panel_total += heights.get(parts[0], 0)
+        except Exception:
+            panel_total = 40
+    if panel_total <= 0:
+        panel_total = 40
+
     dock_h = 0
+    if shutil.which("gsettings"):
+        try:
+            ext = ast.literal_eval(
+                subprocess.check_output(
+                    ["gsettings", "get", "org.cinnamon", "enabled-extensions"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                ).strip()
+            )
+            dock_cfg = Path.home() / ".config/cinnamon/spices/mint-dock@hilyxx/mint-dock@hilyxx.json"
+            if "mint-dock@hilyxx" in ext and dock_cfg.is_file():
+                data = json.loads(dock_cfg.read_text(encoding="utf-8"))
+                pos = (data.get("dock-position") or {}).get("value", "left")
+                if pos in ("top", "bottom"):
+                    icon_size = int((data.get("icon-size") or {}).get("value", 50))
+                    full_width = bool((data.get("full-width") or {}).get("value", False))
+                    dock_css = Path.home() / ".local/share/cinnamon/extensions/mint-dock@hilyxx/stylesheet.css"
+                    seamless_dock = (
+                        full_width
+                        and dock_css.is_file()
+                        and "border-width: 0px;" in dock_css.read_text(encoding="utf-8", errors="ignore")
+                    )
+                    border_pad = 30 if seamless_dock else 32
+                    dock_h = icon_size + border_pad + (0 if full_width else 10)
+        except Exception:
+            dock_h = 0
+    bottom_reserved = panel_total + dock_h
 
 extra = int(os.environ.get("CONKY_EXTRA_BOTTOM_MARGIN", "0") or "0")
-print(panel_total + dock_h + extra)
+reserved_v = top_reserved + bottom_reserved + extra
+
+if os.environ.get("CONKY_SIDEBAR_HEIGHT", "").isdigit():
+    sidebar_height = int(os.environ["CONKY_SIDEBAR_HEIGHT"])
+elif screen_h and screen_h > 200:
+    sidebar_height = max(200, screen_h - reserved_v)
+else:
+    sidebar_height = 1036
+
+# On Wayland wlr-layer-shell (exclusive_zone=0), KWin anchors surfaces inside the
+# workarea already inset by panels, so gap_y/gap_x stay 0. On X11/XWayland, offset
+# top/right explicitly when KDE panels occupy those edges.
+if os.environ.get("CONKY_GAP_Y", "").lstrip("-").isdigit():
+    gap_y = int(os.environ["CONKY_GAP_Y"])
+elif is_kde and backend != "wayland":
+    gap_y = top_reserved
+else:
+    gap_y = 0
+
+if os.environ.get("CONKY_GAP_X", "").lstrip("-").isdigit():
+    gap_x = int(os.environ["CONKY_GAP_X"])
+elif is_kde and backend != "wayland":
+    gap_x = right_reserved
+else:
+    gap_x = 0
+
+if os.environ.get("CONKY_XINERAMA_HEAD", "").isdigit():
+    primary_head = int(os.environ["CONKY_XINERAMA_HEAD"])
+
+if os.environ.get("CONKY_WAYLAND_OUTPUT"):
+    wayland_out = os.environ["CONKY_WAYLAND_OUTPUT"]
+
+print(f"{sidebar_height} {gap_x} {gap_y} {primary_head} {wayland_out}")
 PY
-)"
-        if [[ "$detected_reserved_h" =~ ^[0-9]+$ ]]; then
-            reserved_h="$detected_reserved_h"
-        fi
-    fi
-
-    if [[ "$h" =~ ^[0-9]+$ ]] && [[ "$h" -gt 200 ]]; then
-        echo "$((h - reserved_h))"
-    else
-        echo "1036"
-    fi
-}
-
-# Detect Xinerama head index of the primary monitor for xinerama_head
-detect_primary_head() {
-    if [[ -n "${CONKY_XINERAMA_HEAD:-}" ]]; then
-        echo "$CONKY_XINERAMA_HEAD"
-        return
-    fi
-    local head=""
-    if command -v xrandr >/dev/null 2>&1; then
-        head="$(xrandr --listmonitors 2>/dev/null | awk '/\*\+/{gsub(/:/, "", $1); print $1; exit} /\+\*/{gsub(/:/, "", $1); print $1; exit}')"
-    fi
-    if [[ "$head" =~ ^[0-9]+$ ]]; then
-        echo "$head"
-    else
-        echo "0"
-    fi
 }
 
 export CONKY_SIDEBAR_DIR="$SCRIPT_DIR"
 export FONTCONFIG_FILE="$SCRIPT_DIR/fonts.conf"
-SIDEBAR_HEIGHT="$(detect_height)"
-PRIMARY_HEAD="$(detect_primary_head)"
+
+read -r SIDEBAR_HEIGHT GAP_X GAP_Y PRIMARY_HEAD WAYLAND_OUTPUT < <(detect_geometry)
+WAYLAND_OUTPUT="${WAYLAND_OUTPUT:-}"
 
 # Read simple options from config.lua / local_config.lua if present
 read_lua_opt() {
@@ -222,7 +469,7 @@ fi
 if [[ "$AUTO_THEME" == "true" ]]; then
     DETECT_ARGS=(--state-dir "$STATE_DIR")
     COLLECTOR_ARGS+=(--auto-theme)
-    if [[ "$SYNC_DOCK" == "true" ]]; then
+    if [[ "$SYNC_DOCK" == "true" && "$IS_KDE" -eq 0 ]]; then
         DETECT_ARGS+=(--sync-dock)
         COLLECTOR_ARGS+=(--sync-dock)
     fi
@@ -234,19 +481,31 @@ if [[ "$FAST" -eq 0 || ! -f "$STATE_DIR/state.lua" ]]; then
     python3 "$SCRIPT_DIR/scripts/collector.py" "${COLLECTOR_ARGS[@]}" --once >/dev/null 2>&1 || true
 fi
 
+CONKY_ENV=(
+    CONKY_SIDEBAR_HEIGHT="$SIDEBAR_HEIGHT"
+    CONKY_GAP_X="$GAP_X"
+    CONKY_GAP_Y="$GAP_Y"
+    CONKY_XINERAMA_HEAD="$PRIMARY_HEAD"
+    CONKY_WAYLAND_OUTPUT="$WAYLAND_OUTPUT"
+    CONKY_OUTPUT_BACKEND="$CONKY_OUTPUT_BACKEND"
+    CONKY_MODERN_CONFIG="$CONKY_MODERN_CONFIG"
+    CONKY_WINDOW_TYPE="$CONKY_WINDOW_TYPE"
+)
+
 if [[ "$FOREGROUND" -eq 1 ]]; then
     echo "$$" > "$STATE_DIR/conky.pid"
     python3 "$SCRIPT_DIR/scripts/collector.py" "${COLLECTOR_ARGS[@]}" --conky-pid "$$" >/dev/null 2>&1 &
     COLLECTOR_PID=$!
     echo "$COLLECTOR_PID" > "$STATE_DIR/collector.pid"
-    exec env CONKY_SIDEBAR_HEIGHT="$SIDEBAR_HEIGHT" CONKY_XINERAMA_HEAD="$PRIMARY_HEAD" conky -c "$SCRIPT_DIR/conky.conf"
+    exec env "${CONKY_ENV[@]}" conky -c "$SCRIPT_DIR/conky.conf"
 else
-    nohup env CONKY_SIDEBAR_HEIGHT="$SIDEBAR_HEIGHT" CONKY_XINERAMA_HEAD="$PRIMARY_HEAD" conky -c "$SCRIPT_DIR/conky.conf" >"$STATE_DIR/conky.log" 2>&1 &
+    nohup env "${CONKY_ENV[@]}" conky -c "$SCRIPT_DIR/conky.conf" >"$STATE_DIR/conky.log" 2>&1 &
     CONKY_PID=$!
     echo "$CONKY_PID" > "$STATE_DIR/conky.pid"
 
     nohup python3 "$SCRIPT_DIR/scripts/collector.py" "${COLLECTOR_ARGS[@]}" --conky-pid "$CONKY_PID" >"$STATE_DIR/collector.log" 2>&1 &
     COLLECTOR_PID=$!
     echo "$COLLECTOR_PID" > "$STATE_DIR/collector.pid"
-    echo "Started Conky sidebar (PID $CONKY_PID, height ${SIDEBAR_HEIGHT}px, head ${PRIMARY_HEAD})."
+    TARGET_LABEL="${WAYLAND_OUTPUT:-head ${PRIMARY_HEAD}}"
+    echo "Started Conky sidebar (PID $CONKY_PID, backend ${CONKY_OUTPUT_BACKEND}, height ${SIDEBAR_HEIGHT}px, ${TARGET_LABEL})."
 fi

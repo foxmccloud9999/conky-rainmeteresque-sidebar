@@ -6,8 +6,9 @@ harmonized high-legibility Conky palette, and atomically writes `theme.lua`
 into the runtime state directory.
 
 Currently implements Cinnamon (transparent-panels@germanfr, mint-dock@hilyxx,
-and active Cinnamon theme CSS). Designed so future desktop backends (e.g.
-GNOME, COSMIC) can plug into `DETECTORS`.
+and active Cinnamon theme CSS) and KDE Plasma 5/6 (kdeglobals, plasmarc,
+and active Plasma desktop theme colors). Designed so future desktop backends
+(e.g. GNOME, COSMIC) can plug into `DETECTORS`.
 """
 
 from __future__ import annotations
@@ -329,14 +330,238 @@ def detect_cinnamon() -> Optional[Dict[str, Any]]:
     }
 
 
+def _is_kde_desktop() -> bool:
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    session = os.environ.get("XDG_SESSION_DESKTOP", "").lower()
+    return (
+        "kde" in desktop
+        or "plasma" in desktop
+        or "kde" in session
+        or "plasma" in session
+        or os.environ.get("KDE_FULL_SESSION", "").lower() == "true"
+    )
+
+
+def _parse_kde_ini(path: Path) -> Dict[str, Dict[str, str]]:
+    """Lightweight INI parser for KDE config/color files (tolerates [$i] and %)."""
+    sections: Dict[str, Dict[str, str]] = {}
+    if not path.is_file():
+        return sections
+    cur_section = ""
+    try:
+        for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("[") and "]" in line:
+                sec = line[1 : line.rfind("]")].strip()
+                # Strip KDE immutability suffix like [$i]
+                sec = re.sub(r"\[\$[a-zA-Z]+\]$", "", sec).strip()
+                cur_section = sec
+                sections.setdefault(cur_section, {})
+                continue
+            if "=" in line:
+                k, v = line.split("=", 1)
+                k = re.sub(r"\[\$[a-zA-Z]+\]$", "", k).strip()
+                sections.setdefault(cur_section, {})[k] = v.strip()
+    except OSError:
+        pass
+    return sections
+
+
+def _merge_kde_ini(paths: List[Path]) -> Dict[str, Dict[str, str]]:
+    merged: Dict[str, Dict[str, str]] = {}
+    for p in paths:
+        for sec, kv in _parse_kde_ini(p).items():
+            merged.setdefault(sec, {}).update(kv)
+    return merged
+
+
+def parse_kde_color(text: str) -> Optional[RGBA]:
+    """Parse KDE RGB(A) triplets ('36,39,44') or CSS/hex color strings."""
+    if not text:
+        return None
+    s = text.strip()
+    m = re.match(
+        r"^(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(\d{1,3}))?$",
+        s,
+    )
+    if m:
+        r = clamp01(int(m.group(1)) / 255.0)
+        g = clamp01(int(m.group(2)) / 255.0)
+        b = clamp01(int(m.group(3)) / 255.0)
+        a = clamp01(int(m.group(4)) / 255.0) if m.group(4) is not None else 1.0
+        return (r, g, b, a)
+    # KDE sometimes stores #AARRGGBB in General/AccentColor
+    m_argb = re.match(r"^#([0-9a-fA-F]{2})([0-9a-fA-F]{6})$", s)
+    if m_argb:
+        a = int(m_argb.group(1), 16) / 255.0
+        hx = m_argb.group(2)
+        return (
+            int(hx[0:2], 16) / 255.0,
+            int(hx[2:4], 16) / 255.0,
+            int(hx[4:6], 16) / 255.0,
+            a,
+        )
+    return parse_css_color(s)
+
+
+def _find_kde_plasma_theme_colors(theme_name: str) -> Optional[Path]:
+    if not theme_name or theme_name == "default":
+        return None
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
+    candidates = [
+        xdg_data / "plasma" / "desktoptheme" / theme_name / "colors",
+        Path("/usr/share/plasma/desktoptheme") / theme_name / "colors",
+        Path("/usr/local/share/plasma/desktoptheme") / theme_name / "colors",
+    ]
+    return next((p for p in candidates if p.is_file()), None)
+
+
+def _find_kde_color_scheme(scheme_name: str) -> Optional[Path]:
+    if not scheme_name:
+        return None
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
+    candidates = [
+        xdg_data / "color-schemes" / f"{scheme_name}.colors",
+        Path("/usr/share/color-schemes") / f"{scheme_name}.colors",
+        Path("/usr/local/share/color-schemes") / f"{scheme_name}.colors",
+    ]
+    return next((p for p in candidates if p.is_file()), None)
+
+
+def _get_kde_color(ini: Dict[str, Dict[str, str]], section: str, key: str) -> Optional[RGBA]:
+    raw = (ini.get(section) or {}).get(key, "")
+    return parse_kde_color(raw)
+
+
+def detect_kde() -> Optional[Dict[str, Any]]:
+    """Detect panel backdrop and accents from KDE Plasma 5/6 configuration."""
+    if not _is_kde_desktop():
+        return None
+
+    cfg_home = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    kdeglobals_paths = [
+        cfg_home / "kdedefaults" / "kdeglobals",
+        cfg_home / "kdeglobals",
+    ]
+    plasmarc_paths = [
+        cfg_home / "kdedefaults" / "plasmarc",
+        cfg_home / "plasmarc",
+    ]
+
+    kde_ini = _merge_kde_ini(kdeglobals_paths)
+    plasma_ini = _merge_kde_ini(plasmarc_paths)
+
+    scheme_name = (kde_ini.get("General") or {}).get("ColorScheme", "").strip()
+    plasma_theme = (plasma_ini.get("Theme") or {}).get("name", "").strip()
+
+    # Load base color scheme file if referenced, then overlay kdeglobals on top
+    scheme_path = _find_kde_color_scheme(scheme_name)
+    color_ini = _merge_kde_ini(
+        ([scheme_path] if scheme_path else []) + kdeglobals_paths
+    )
+
+    # Plasma desktop theme colors file (if the Plasma style overrides panel colors)
+    plasma_colors_path = _find_kde_plasma_theme_colors(plasma_theme)
+    plasma_colors_ini = _parse_kde_ini(plasma_colors_path) if plasma_colors_path else {}
+
+    sources: List[str] = []
+    panel_bg: Optional[RGBA] = None
+
+    # 1. Panel backdrop: prefer Plasma desktop theme colors if present, else kdeglobals
+    for sec, key in (
+        ("Colors:Window", "BackgroundNormal"),
+        ("Colors:Header", "BackgroundNormal"),
+        ("WM", "activeBackground"),
+    ):
+        if plasma_colors_ini:
+            c = _get_kde_color(plasma_colors_ini, sec, key)
+            if c:
+                panel_bg = c
+                sources.append(f"kde-plasma:{plasma_theme}")
+                break
+        c = _get_kde_color(color_ini, sec, key)
+        if c:
+            panel_bg = c
+            sources.append(f"kde:{scheme_name or 'kdeglobals'}")
+            break
+
+    # 2. Accent colors: explicit Plasma 6 AccentColor wins, then Selection / Focus / Active
+    primary_accent: Optional[RGBA] = None
+    secondary_accent: Optional[RGBA] = None
+
+    explicit_accent = _get_kde_color(color_ini, "General", "AccentColor")
+    if explicit_accent:
+        primary_accent = explicit_accent
+        sources.append("kde-accent")
+
+    accent_candidates = [
+        _get_kde_color(color_ini, "Colors:Selection", "BackgroundNormal"),
+        _get_kde_color(color_ini, "Colors:Window", "ForegroundActive"),
+        _get_kde_color(color_ini, "Colors:Window", "DecorationHover"),
+        _get_kde_color(color_ini, "Colors:Window", "DecorationFocus"),
+    ]
+    if plasma_colors_ini:
+        accent_candidates.extend(
+            [
+                _get_kde_color(plasma_colors_ini, "Colors:Selection", "BackgroundNormal"),
+                _get_kde_color(plasma_colors_ini, "Colors:Window", "ForegroundActive"),
+            ]
+        )
+
+    for cand in accent_candidates:
+        if not cand:
+            continue
+        _, _, sat = colorsys.rgb_to_hls(cand[0], cand[1], cand[2])
+        if sat < 0.15:
+            continue
+        if primary_accent is None:
+            primary_accent = cand
+        elif secondary_accent is None and cand[:3] != primary_accent[:3]:
+            secondary_accent = cand
+            break
+
+    if panel_bg is None and primary_accent is None:
+        return None
+
+    return {
+        "source": "+".join(dict.fromkeys(sources)) or "kde",
+        "colors": derive_palette(panel_bg, primary_accent, secondary_accent),
+    }
+
+
 # Register DE detectors in priority order (future: detect_gnome, detect_cosmic, ...)
 DETECTORS: List[Callable[[], Optional[Dict[str, Any]]]] = [
+    detect_kde,
     detect_cinnamon,
 ]
 
 
 def get_watch_signature() -> str:
     """Cheap fingerprint of watched DE theme/panel/dock files for live updates."""
+    if _is_kde_desktop():
+        cfg_home = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+        watched = [
+            cfg_home / "kdeglobals",
+            cfg_home / "kdedefaults" / "kdeglobals",
+            cfg_home / "plasmarc",
+            cfg_home / "kdedefaults" / "plasmarc",
+        ]
+        plasma_ini = _merge_kde_ini([cfg_home / "kdedefaults" / "plasmarc", cfg_home / "plasmarc"])
+        plasma_theme = (plasma_ini.get("Theme") or {}).get("name", "").strip()
+        pcolors = _find_kde_plasma_theme_colors(plasma_theme)
+        if pcolors:
+            watched.append(pcolors)
+        parts = [os.environ.get("XDG_CURRENT_DESKTOP", ""), plasma_theme]
+        for p in watched:
+            try:
+                st = p.stat()
+                parts.append(f"{p}:{st.st_mtime_ns}:{st.st_size}")
+            except OSError:
+                parts.append(f"{p}:missing")
+        return "|".join(parts)
+
     theme_name = _get_cinnamon_theme_name()
     watched = [
         Path.home() / ".config/cinnamon/spices/transparent-panels@germanfr/transparent-panels@germanfr.json",
@@ -561,7 +786,7 @@ def detect_and_write(state_dir: Path, sync_dock: bool = False) -> Optional[Dict[
     final_path = state_dir / "theme.lua"
     if payload:
         write_theme_lua(state_dir, payload)
-        if sync_dock:
+        if sync_dock and not _is_kde_desktop() and not str(payload.get("source", "")).startswith("kde"):
             sync_cinnamon_panel(payload["colors"])
             sync_cinnamon_dock(payload["colors"])
         return payload

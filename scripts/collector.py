@@ -208,6 +208,9 @@ def collect_sysinfo_static() -> Dict[str, str]:
         os_name = kv.get("PRETTY_NAME") or (
             f"{kv.get('NAME', 'Linux')} {kv.get('VERSION', '')}".strip()
         )
+        ver_id = kv.get("VERSION_ID", "").strip()
+        if ver_id and ver_id not in os_name:
+            os_name = f"{os_name} {ver_id}"
     return {
         "hostname": hostname,
         "os": os_name,
@@ -216,25 +219,67 @@ def collect_sysinfo_static() -> Dict[str, str]:
 
 
 def collect_updates() -> Tuple[int, str]:
-    apt_count = 0
+    pkg_count = 0
+    staged_ostree = False
+    is_ostree = Path("/run/ostree-booted").exists()
+
     if shutil.which("mintupdate-cli"):
         rc, out = run_cmd(["mintupdate-cli", "list"], timeout=8.0)
         if rc == 0:
-            apt_count = sum(1 for ln in out.splitlines() if ln.strip())
+            pkg_count = sum(1 for ln in out.splitlines() if ln.strip())
         else:
             rc2, out2 = run_cmd(
                 ["apt-get", "-s", "-o", "Debug::NoLocking=true", "upgrade"],
                 timeout=8.0,
             )
             if rc2 == 0:
-                apt_count = sum(1 for ln in out2.splitlines() if ln.startswith("Inst "))
+                pkg_count = sum(1 for ln in out2.splitlines() if ln.startswith("Inst "))
     elif shutil.which("apt-get"):
         rc2, out2 = run_cmd(
             ["apt-get", "-s", "-o", "Debug::NoLocking=true", "upgrade"],
             timeout=8.0,
         )
         if rc2 == 0:
-            apt_count = sum(1 for ln in out2.splitlines() if ln.startswith("Inst "))
+            pkg_count = sum(1 for ln in out2.splitlines() if ln.startswith("Inst "))
+    elif is_ostree and shutil.which("rpm-ostree"):
+        # Non-locking check for a staged/pending atomic OS image update
+        rc_os, out_os = run_cmd(["rpm-ostree", "status", "--json"], timeout=5.0)
+        if rc_os == 0 and out_os:
+            try:
+                data = json.loads(out_os)
+                for dep in data.get("deployments") or []:
+                    if not dep.get("booted") and (dep.get("staged") or dep.get("pending")):
+                        staged_ostree = True
+                        pkg_count = 1
+                        break
+            except Exception:
+                pass
+    elif not is_ostree and shutil.which("dnf5"):
+        rc_d, out_d = run_cmd(["dnf5", "check-upgrade", "-q", "--cacheonly"], timeout=8.0)
+        if rc_d == 100 and out_d:
+            pkg_count = sum(
+                1
+                for ln in out_d.splitlines()
+                if ln.strip() and not ln.startswith(("Last metadata", "Obsoleting", "Security"))
+            )
+    elif not is_ostree and shutil.which("dnf"):
+        rc_d, out_d = run_cmd(["dnf", "check-update", "-q", "-C"], timeout=8.0)
+        if rc_d == 100 and out_d:
+            pkg_count = sum(
+                1
+                for ln in out_d.splitlines()
+                if ln.strip() and not ln.startswith(("Last metadata", "Obsoleting", "Security"))
+            )
+    elif shutil.which("checkupdates"):
+        rc_p, out_p = run_cmd(["checkupdates"], timeout=8.0)
+        if rc_p == 0 and out_p:
+            pkg_count = sum(1 for ln in out_p.splitlines() if ln.strip())
+    elif shutil.which("zypper"):
+        rc_z, out_z = run_cmd(["zypper", "--non-interactive", "list-updates"], timeout=8.0)
+        if rc_z == 0 and out_z:
+            pkg_count = sum(
+                1 for ln in out_z.splitlines() if ln.strip().startswith("v |")
+            )
 
     flatpak_count = 0
     if shutil.which("flatpak"):
@@ -245,8 +290,13 @@ def collect_updates() -> Tuple[int, str]:
         if rc_fp == 0 and out_fp:
             flatpak_count = sum(1 for ln in out_fp.splitlines() if ln.strip())
 
-    total = apt_count + flatpak_count
-    text = "1 update pending." if total == 1 else f"{total} updates pending."
+    total = pkg_count + flatpak_count
+    if staged_ostree and flatpak_count == 0:
+        text = "1 OS update staged."
+    elif total == 1:
+        text = "1 update pending."
+    else:
+        text = f"{total} updates pending."
     return total, text
 
 
@@ -259,7 +309,32 @@ def collect_disks(max_drives: int, extra_mounts: Optional[List[str]] = None) -> 
         return []
 
     by_dev: Dict[str, Dict[str, Any]] = {}
+    has_real_root = False
     gb = 1024.0 ** 3
+
+    def mount_priority(target: str) -> Tuple[int, int, str]:
+        if target == "/":
+            return (0, 1, target)
+        if target == "/home":
+            return (1, len(target), target)
+        if target == "/sysroot":
+            return (2, len(target), target)
+        if target == "/var/home":
+            return (3, len(target), target)
+        if target == "/var":
+            return (4, len(target), target)
+        if target == "/etc":
+            return (9, len(target), target)
+        return (5, len(target), target)
+
+    skip_prefixes = (
+        "/snap",
+        "/var/snap",
+        "/var/lib/containers",
+        "/var/lib/docker",
+        "/var/lib/flatpak",
+        "/var/roothome",
+    )
 
     for line in out.splitlines()[1:]:
         parts = line.split(None, 3)
@@ -270,7 +345,7 @@ def collect_disks(max_drives: int, extra_mounts: Optional[List[str]] = None) -> 
             continue
         if any(tok in src for tok in ("/dev/loop", "/dev/zram", "/dev/sr")):
             continue
-        if target in ("/boot", "/boot/efi") or target.startswith("/snap") or target.startswith("/var/snap"):
+        if target in ("/boot", "/boot/efi", "/usr") or target.startswith(skip_prefixes):
             continue
         try:
             total_b = int(size_s)
@@ -284,9 +359,12 @@ def collect_disks(max_drives: int, extra_mounts: Optional[List[str]] = None) -> 
         if total_b < (1024 ** 3):
             continue
 
+        if target == "/":
+            has_real_root = True
+
         prev = by_dev.get(src)
-        # Prefer shortest mountpoint when the same block device is bind-mounted
-        if prev and len(prev["target"]) <= len(target):
+        # Prefer canonical mountpoint when the same block device is bind-mounted
+        if prev and mount_priority(prev["target"]) <= mount_priority(target):
             continue
 
         by_dev[src] = {
@@ -296,21 +374,31 @@ def collect_disks(max_drives: int, extra_mounts: Optional[List[str]] = None) -> 
             "ratio": round(min(1.0, max(0.0, used_b / total_b)), 4),
         }
 
+    # Drop devices whose only seen mountpoint was /etc unless no other disks exist
+    filtered = [d for d in by_dev.values() if d["target"] != "/etc"] or list(by_dev.values())
+
     def sort_key(item: Dict[str, Any]) -> Tuple[int, str]:
         t = item["target"]
         if t == "/":
+            return (0, t)
+        if not has_real_root and t in ("/sysroot", "/var/home", "/var"):
             return (0, t)
         if t == "/home":
             return (1, t)
         return (2, t)
 
-    items = sorted(by_dev.values(), key=sort_key)[:max_drives]
+    items = sorted(filtered, key=sort_key)[:max_drives]
     seen_targets = {item["target"] for item in items}
     result: List[Dict[str, Any]] = []
+    ostree_root_labeled = False
     for item in items:
         t = item["target"]
         if t in ("/", "/home"):
             label = t
+        elif not has_real_root and not ostree_root_labeled and t in ("/sysroot", "/var/home", "/var"):
+            # Fedora Atomic / OSTree / composefs backing system drive
+            label = "/"
+            ostree_root_labeled = True
         else:
             label = os.path.basename(t) or t
         result.append(
@@ -1190,10 +1278,62 @@ def conky_alive(conky_pid: Optional[int]) -> bool:
     return os.path.exists(f"/proc/{conky_pid}")
 
 
-def detect_primary_resolution() -> Optional[Tuple[int, int]]:
-    rc, out = run_cmd(["xrandr", "--current"], timeout=1.5)
+def _detect_primary_resolution_kscreen() -> Optional[Tuple[int, int]]:
+    if not shutil.which("kscreen-doctor"):
+        return None
+    rc, out = run_cmd(["kscreen-doctor", "-o"], timeout=2.0)
     if rc != 0 or not out:
         return None
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", out)
+    best: Optional[Tuple[int, Tuple[int, int]]] = None
+    cur_enabled = False
+    cur_connected = False
+    cur_prio = 999
+    cur_res: Optional[Tuple[int, int]] = None
+
+    def flush() -> None:
+        nonlocal best
+        if cur_enabled and cur_connected and cur_res:
+            w, h = cur_res
+            if w > 200 and h > 200:
+                if best is None or cur_prio < best[0]:
+                    best = (cur_prio, (w, h))
+
+    for raw_line in clean.splitlines():
+        line = raw_line.strip()
+        if line.startswith("Output:"):
+            flush()
+            cur_enabled = False
+            cur_connected = False
+            cur_prio = 999
+            cur_res = None
+            continue
+        if line == "enabled":
+            cur_enabled = True
+        elif line == "connected":
+            cur_connected = True
+        elif line.startswith("priority"):
+            m_p = re.search(r"priority\s+(\d+)", line)
+            if m_p:
+                cur_prio = int(m_p.group(1))
+        elif line.startswith("Geometry:"):
+            m_g = re.search(r"(\d+)x(\d+)", line)
+            if m_g:
+                cur_res = (int(m_g.group(1)), int(m_g.group(2)))
+    flush()
+    return best[1] if best else None
+
+
+def detect_primary_resolution() -> Optional[Tuple[int, int]]:
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    if "kde" in desktop or "plasma" in desktop or os.environ.get("KDE_FULL_SESSION", "").lower() == "true":
+        res = _detect_primary_resolution_kscreen()
+        if res is not None:
+            return res
+
+    rc, out = run_cmd(["xrandr", "--current"], timeout=1.5)
+    if rc != 0 or not out:
+        return _detect_primary_resolution_kscreen()
     fallback: Optional[Tuple[int, int]] = None
     for line in out.splitlines():
         if " connected " not in line:

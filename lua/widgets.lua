@@ -15,15 +15,15 @@ function M.clock(cr, x, y, w, state, cfg, draw)
     local cx = x + w * 0.5
     local date_str = os.date("%A, %e %B %Y"):gsub("%s+", " "):upper()
 
-    local time_y = y + (cfg.compact and 40 or 48)
+    local time_y = y + (cfg.ultra_compact and 36 or (cfg.compact and 40 or 48))
     if cfg.clock_24h then
-        local time_size = cfg.compact and 50 or 58
+        local time_size = cfg.ultra_compact and 44 or (cfg.compact and 50 or 58)
         draw.draw_text_center(cr, cx, time_y, os.date("%H:%M"), cfg.fonts.thin, time_size, cfg.colors.text_primary)
     else
         local digits = os.date("%I:%M"):gsub("^0", "")
         local ampm = os.date("%p")
-        local time_size = cfg.compact and 48 or 54
-        local ampm_size = cfg.compact and 14 or 16
+        local time_size = cfg.ultra_compact and 42 or (cfg.compact and 48 or 54)
+        local ampm_size = cfg.ultra_compact and 13 or (cfg.compact and 14 or 16)
         local gap = 6
         local dw = draw.text_width(cr, digits, cfg.fonts.thin, time_size)
         local aw = draw.text_width(cr, ampm, cfg.fonts.light, ampm_size)
@@ -32,8 +32,8 @@ function M.clock(cr, x, y, w, state, cfg, draw)
         draw.draw_text_left(cr, start_x + dw + gap, time_y, ampm, cfg.fonts.light, ampm_size, cfg.colors.text_secondary)
     end
 
-    local date_y = time_y + (cfg.compact and 19 or 22)
-    draw.draw_text_center(cr, cx, date_y, date_str, cfg.fonts.light, 11.5, cfg.colors.text_secondary)
+    local date_y = time_y + (cfg.ultra_compact and 17 or (cfg.compact and 19 or 22))
+    draw.draw_text_center(cr, cx, date_y, date_str, cfg.fonts.light, cfg.ultra_compact and 11 or 11.5, cfg.colors.text_secondary)
 
     return date_y + cfg.section_gap + (cfg.compact and 0 or 2)
 end
@@ -49,10 +49,11 @@ function M.sysinfo(cr, x, y, w, state, cfg, draw)
         { "Updates", si.updates_text or "Checking…",       upd_color },
     }
 
-    local pitch = cfg.compact and 17.5 or 19
+    local pitch = cfg.ultra_compact and 15.5 or (cfg.compact and 17.5 or 19)
     local cur_y = y + 12
+    local row_sz = cfg.ultra_compact and 11.5 or 12.5
     for _, r in ipairs(rows) do
-        draw.draw_kv_row_fit(cr, x, cur_y, w, r[1], r[2], cfg, 12.5, cfg.colors.text_secondary, r[3])
+        draw.draw_kv_row_fit(cr, x, cur_y, w, r[1], r[2], cfg, row_sz, cfg.colors.text_secondary, r[3])
         cur_y = cur_y + pitch
     end
 
@@ -62,10 +63,10 @@ end
 function M.cpu(cr, x, y, w, state, cfg, draw)
     local pct = math.floor((state.cpu_pct or 0) + 0.5)
     local label_y = y + 12
-    draw.draw_kv_row(cr, x, label_y, w, "CPU", string.format("%d %%", pct), cfg, 13, cfg.colors.text_secondary, cfg.colors.text_primary)
+    draw.draw_kv_row(cr, x, label_y, w, "CPU", string.format("%d %%", pct), cfg, cfg.ultra_compact and 12 or 13, cfg.colors.text_secondary, cfg.colors.text_primary)
 
-    local graph_y = label_y + 10
-    local graph_h = cfg.compact and 32 or 40
+    local graph_y = label_y + (cfg.ultra_compact and 8 or 10)
+    local graph_h = cfg.ultra_compact and 26 or (cfg.compact and 32 or 40)
     draw.draw_area_graph(cr, x, graph_y, w, graph_h, state.cpu_history, cfg)
 
     return graph_y + graph_h + cfg.section_gap
@@ -75,13 +76,13 @@ function M.ram(cr, x, y, w, state, cfg, draw)
     local ram = state.ram or { used_gb = 0, total_gb = 0, ratio = 0 }
     local label_y = y + 12
     local val = string.format("%.1f GB / %.1f GB", ram.used_gb, ram.total_gb)
-    draw.draw_kv_row(cr, x, label_y, w, "RAM", val, cfg, 13, cfg.colors.text_secondary, cfg.colors.text_primary)
+    draw.draw_kv_row(cr, x, label_y, w, "RAM", val, cfg, cfg.ultra_compact and 12 or 13, cfg.colors.text_secondary, cfg.colors.text_primary)
 
-    local bar_y = label_y + 12
-    local bar_h = 11
+    local bar_y = label_y + (cfg.ultra_compact and 9 or 12)
+    local bar_h = cfg.ultra_compact and 9 or 11
     draw.draw_ram_bar(cr, x, bar_y, w, bar_h, ram.ratio, cfg)
 
-    return bar_y + bar_h + cfg.section_gap + 2
+    return bar_y + bar_h + cfg.section_gap + (cfg.ultra_compact and 0 or 2)
 end
 
 local function format_storage(gb)
@@ -115,11 +116,11 @@ function M.disks(cr, x, y, w, state, cfg, draw)
         else
             val = string.format("%s / %s used", format_storage(d.used_gb), format_storage(d.total_gb))
         end
-        draw.draw_kv_row_fit(cr, x, row_y, w, d.label or "/", val, cfg, 12.5, cfg.colors.text_secondary, cfg.colors.text_secondary)
+        draw.draw_kv_row_fit(cr, x, row_y, w, d.label or "/", val, cfg, cfg.ultra_compact and 11.5 or 12.5, cfg.colors.text_secondary, cfg.colors.text_secondary)
 
-        local bar_y = row_y + 9
+        local bar_y = row_y + (cfg.ultra_compact and 7 or 9)
         draw.draw_thin_bar(cr, x, bar_y, w, 3, d.offline and 0 or (d.ratio or 0), cfg)
-        cur_y = bar_y + 3 + (cfg.compact and 10 or 13)
+        cur_y = bar_y + 3 + (cfg.ultra_compact and 8 or (cfg.compact and 10 or 13))
     end
 
     return cur_y + (cfg.section_gap - 10)
@@ -139,7 +140,7 @@ function M.network(cr, x, y, w, state, cfg, draw)
             { "Ext IPv4",   net.external_ipv4 or net.external_ip or "--" },
             { "Ext IPv6",   net.external_ipv6 or "--" },
         }
-        pitch = cfg.compact and 17.5 or 19
+        pitch = cfg.ultra_compact and 15.5 or (cfg.compact and 17.5 or 19)
     else
         rows = {
             { "Download",    net.down or "0.0 KB/s" },
@@ -148,12 +149,13 @@ function M.network(cr, x, y, w, state, cfg, draw)
             { "Local IP",    net.local_ip or "--" },
             { "External IP", net.external_ip or "--" },
         }
-        pitch = cfg.compact and 18.5 or 21
+        pitch = cfg.ultra_compact and 16.5 or (cfg.compact and 18.5 or 21)
     end
 
     local cur_y = y + 12
+    local row_sz = cfg.ultra_compact and 11.5 or 12.5
     for _, r in ipairs(rows) do
-        draw.draw_kv_row_fit(cr, x, cur_y, w, r[1], r[2], cfg, 12.5, cfg.colors.text_secondary, cfg.colors.text_secondary)
+        draw.draw_kv_row_fit(cr, x, cur_y, w, r[1], r[2], cfg, row_sz, cfg.colors.text_secondary, cfg.colors.text_secondary)
         cur_y = cur_y + pitch
     end
 
@@ -167,7 +169,7 @@ function M.media(cr, x, y, w, state, cfg, draw, icons)
         return y
     end
 
-    local art_size = cfg.compact and 48 or 56
+    local art_size = cfg.ultra_compact and 42 or (cfg.compact and 48 or 56)
     local text_x = x + art_size + 14
     local text_w = w - art_size - 14
 
@@ -179,20 +181,20 @@ function M.media(cr, x, y, w, state, cfg, draw, icons)
         local len_s = media.length_sec or 0
         local time_str = string.format("%s / %s", format_duration(pos_s), format_duration(len_s))
 
-        draw.draw_text_ellipsis(cr, text_x, y + (cfg.compact and 14 or 16), text_w, title, cfg.fonts.regular, 13, cfg.colors.text_primary)
-        draw.draw_text_ellipsis(cr, text_x, y + (cfg.compact and 30 or 34), text_w, artist, cfg.fonts.light, 12, cfg.colors.text_secondary)
-        draw.draw_text_left(cr, text_x, y + (cfg.compact and 45 or 51), time_str, cfg.fonts.light, 11.5, cfg.colors.text_muted)
+        draw.draw_text_ellipsis(cr, text_x, y + (cfg.ultra_compact and 12 or (cfg.compact and 14 or 16)), text_w, title, cfg.fonts.regular, cfg.ultra_compact and 12 or 13, cfg.colors.text_primary)
+        draw.draw_text_ellipsis(cr, text_x, y + (cfg.ultra_compact and 26 or (cfg.compact and 30 or 34)), text_w, artist, cfg.fonts.light, cfg.ultra_compact and 11.5 or 12, cfg.colors.text_secondary)
+        draw.draw_text_left(cr, text_x, y + (cfg.ultra_compact and 40 or (cfg.compact and 45 or 51)), time_str, cfg.fonts.light, cfg.ultra_compact and 11 or 11.5, cfg.colors.text_muted)
 
         local ratio = (len_s > 0) and (pos_s / len_s) or 0
-        local bar_y = y + art_size + (cfg.compact and 9 or 11)
+        local bar_y = y + art_size + (cfg.ultra_compact and 7 or (cfg.compact and 9 or 11))
         draw.draw_thin_bar(cr, x, bar_y, w, 3, ratio, cfg)
         return bar_y + 3 + cfg.section_gap
     else
         icons.music_placeholder(cr, x, y, art_size, cfg)
-        draw.draw_text_left(cr, text_x, y + (cfg.compact and 20 or 23), "Nothing playing", cfg.fonts.light, 13, cfg.colors.text_secondary)
-        draw.draw_text_left(cr, text_x, y + (cfg.compact and 37 or 41), "MPRIS idle", cfg.fonts.light, 11.5, cfg.colors.text_muted)
+        draw.draw_text_left(cr, text_x, y + (cfg.ultra_compact and 17 or (cfg.compact and 20 or 23)), "Nothing playing", cfg.fonts.light, cfg.ultra_compact and 12 or 13, cfg.colors.text_secondary)
+        draw.draw_text_left(cr, text_x, y + (cfg.ultra_compact and 32 or (cfg.compact and 37 or 41)), "MPRIS idle", cfg.fonts.light, cfg.ultra_compact and 11 or 11.5, cfg.colors.text_muted)
 
-        local bar_y = y + art_size + (cfg.compact and 9 or 11)
+        local bar_y = y + art_size + (cfg.ultra_compact and 7 or (cfg.compact and 9 or 11))
         draw.draw_thin_bar(cr, x, bar_y, w, 3, 0, cfg)
         return bar_y + 3 + cfg.section_gap
     end
@@ -200,24 +202,24 @@ end
 
 function M.weather(cr, x, y, w, state, cfg, draw, icons)
     local wx = state.weather or {}
-    local icon_size = 38
+    local icon_size = cfg.ultra_compact and 34 or 38
     icons.weather(cr, x, y, icon_size, wx.icon or "cloud", cfg)
 
     local temp_str = "--°"
     if wx.temp ~= nil then
         temp_str = string.format("%d°", math.floor(tonumber(wx.temp) + 0.5))
     end
-    draw.draw_text_left(cr, x + icon_size + 14, y + 32, temp_str, cfg.fonts.thin, 36, cfg.colors.text_primary)
+    draw.draw_text_left(cr, x + icon_size + 14, y + (cfg.ultra_compact and 29 or 32), temp_str, cfg.fonts.thin, cfg.ultra_compact and 32 or 36, cfg.colors.text_primary)
 
     local city = wx.city or "Locating…"
     local cond = wx.condition or "Fetching"
-    draw.draw_text_right(cr, x + w, y + 16, city, cfg.fonts.light, 12.5, cfg.colors.text_secondary)
-    draw.draw_text_right(cr, x + w, y + 33, cond, cfg.fonts.light, 12, cfg.colors.text_muted)
+    draw.draw_text_right(cr, x + w, y + (cfg.ultra_compact and 14 or 16), city, cfg.fonts.light, cfg.ultra_compact and 12 or 12.5, cfg.colors.text_secondary)
+    draw.draw_text_right(cr, x + w, y + (cfg.ultra_compact and 29 or 33), cond, cfg.fonts.light, cfg.ultra_compact and 11.5 or 12, cfg.colors.text_muted)
 
     local cur_y = y + icon_size
     local forecast = wx.forecast
     if cfg.show_forecast ~= false and type(forecast) == "table" and #forecast > 0 then
-        local div_y = cur_y + 12
+        local div_y = cur_y + (cfg.ultra_compact and 8 or 12)
         draw.set_rgba(cr, cfg.colors.panel_border)
         cairo_set_line_width(cr, 1.0)
         cairo_move_to(cr, x, div_y + 0.5)
@@ -238,25 +240,26 @@ function M.weather(cr, x, y, w, state, cfg, draw, icons)
         end
         if week_min == math.huge then week_min, week_max = 0, 100 end
 
-        local row_y = div_y + (cfg.compact and 19 or 22)
-        local row_pitch = cfg.compact and 20.5 or 24
+        local row_y = div_y + (cfg.ultra_compact and 16 or (cfg.compact and 19 or 22))
+        local row_pitch = cfg.ultra_compact and 17.5 or (cfg.compact and 20.5 or 24)
+        local fc_sz = cfg.ultra_compact and 11.5 or 12
         local bar_x = x + 106
         local bar_w = math.max(36, w - 138)
         for i, d in ipairs(forecast) do
             local day_col = (i == 1) and cfg.colors.text_primary or cfg.colors.text_secondary
-            draw.draw_text_left(cr, x, row_y, d.day or "", cfg.fonts.light, 12, day_col)
-            icons.weather(cr, x + 48, row_y - 13, 17, d.icon or "cloud", cfg)
+            draw.draw_text_left(cr, x, row_y, d.day or "", cfg.fonts.light, fc_sz, day_col)
+            icons.weather(cr, x + 48, row_y - (cfg.ultra_compact and 12 or 13), cfg.ultra_compact and 15 or 17, d.icon or "cloud", cfg)
 
             local lo_s = d.low ~= nil and string.format("%d°", math.floor(d.low + 0.5)) or "--"
             local hi_s = d.high ~= nil and string.format("%d°", math.floor(d.high + 0.5)) or "--"
-            draw.draw_text_right(cr, x + 98, row_y, lo_s, cfg.fonts.light, 12, cfg.colors.text_muted)
+            draw.draw_text_right(cr, x + 98, row_y, lo_s, cfg.fonts.light, fc_sz, cfg.colors.text_muted)
             draw.draw_temp_range_bar(
                 cr, bar_x, row_y - 6.5, bar_w, 4.5,
                 d.low, d.high, week_min, week_max,
                 (i == 1) and wx.temp or nil,
                 cfg
             )
-            draw.draw_text_right(cr, x + w, row_y, hi_s, cfg.fonts.light, 12, cfg.colors.text_primary)
+            draw.draw_text_right(cr, x + w, row_y, hi_s, cfg.fonts.light, fc_sz, cfg.colors.text_primary)
             row_y = row_y + row_pitch
         end
         cur_y = row_y - 10
@@ -264,15 +267,15 @@ function M.weather(cr, x, y, w, state, cfg, draw, icons)
 
     local alerts = wx.alerts
     if cfg.show_alerts ~= false and type(alerts) == "table" and #alerts > 0 then
-        local div_y = cur_y + 10
+        local div_y = cur_y + (cfg.ultra_compact and 8 or 10)
         draw.set_rgba(cr, cfg.colors.panel_border)
         cairo_set_line_width(cr, 1.0)
         cairo_move_to(cr, x, div_y + 0.5)
         cairo_line_to(cr, x + w, div_y + 0.5)
         cairo_stroke(cr)
 
-        local row_y = div_y + (cfg.compact and 18 or 20)
-        local row_pitch = cfg.compact and 18 or 20
+        local row_y = div_y + (cfg.ultra_compact and 15 or (cfg.compact and 18 or 20))
+        local row_pitch = cfg.ultra_compact and 16 or (cfg.compact and 18 or 20)
         local max_alerts = math.min(#alerts, cfg.max_alerts or 5)
         for i = 1, max_alerts do
             local al = alerts[i]

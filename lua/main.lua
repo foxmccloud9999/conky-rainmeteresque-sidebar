@@ -180,10 +180,15 @@ local function render_frame(cr, win_w, win_h)
 
     local effective_colors = resolve_colors()
 
-    -- Paint translucent sidebar panel
+    -- Paint translucent sidebar panel using SOURCE so alpha never accumulates across Wayland frames
+    cairo_save(cr)
+    if CAIRO_OPERATOR_SOURCE then
+        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE)
+    end
     draw.set_rgba(cr, effective_colors.panel_bg)
     cairo_rectangle(cr, 0, 0, win_w, win_h)
     cairo_fill(cr)
+    cairo_restore(cr)
 
     -- Optional 1px left edge highlight
     if cfg.show_panel_border then
@@ -222,7 +227,12 @@ local function render_frame(cr, win_w, win_h)
         frame_cfg[k] = v
     end
     frame_cfg.colors = effective_colors
-    if win_h < 1060 then
+    if win_h < 900 then
+        frame_cfg.top_padding = math.min(cfg.top_padding, 10)
+        frame_cfg.section_gap = math.min(cfg.section_gap, 10)
+        frame_cfg.compact = true
+        frame_cfg.ultra_compact = true
+    elseif win_h < 1060 then
         frame_cfg.top_padding = math.min(cfg.top_padding, 14)
         frame_cfg.section_gap = math.min(cfg.section_gap, 13)
         frame_cfg.compact = true
@@ -250,17 +260,28 @@ function conky_main()
     local updates = tonumber(conky_parse("${updates}")) or 0
     if updates < 2 then return end
 
-    if not cairo_xlib_surface_create then
-        return
+    local cs = nil
+    local owns_surface = false
+
+    -- Prefer backend-agnostic conky_surface() (Conky 1.27+ Wayland & X11)
+    if type(conky_surface) == "function" then
+        cs = conky_surface()
     end
 
-    local cs = cairo_xlib_surface_create(
-        conky_window.display,
-        conky_window.drawable,
-        conky_window.visual,
-        conky_window.width,
-        conky_window.height
-    )
+    -- Fallback to Xlib surface for Conky 1.22..1.26 on X11 / XWayland
+    if not cs and cairo_xlib_surface_create
+        and conky_window.display and conky_window.drawable and conky_window.visual
+    then
+        cs = cairo_xlib_surface_create(
+            conky_window.display,
+            conky_window.drawable,
+            conky_window.visual,
+            conky_window.width,
+            conky_window.height
+        )
+        owns_surface = true
+    end
+
     if not cs then return end
 
     local cr = cairo_create(cs)
@@ -272,5 +293,7 @@ function conky_main()
         cairo_destroy(cr)
     end
 
-    cairo_surface_destroy(cs)
+    if owns_surface then
+        cairo_surface_destroy(cs)
+    end
 end

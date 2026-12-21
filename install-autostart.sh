@@ -23,6 +23,7 @@ Terminal=false
 Categories=System;Monitor;
 X-GNOME-Autostart-enabled=true
 X-GNOME-Autostart-Delay=5
+X-KDE-autostart-after=panel
 EOF
 
 echo "Installed autostart entry at $DESKTOP_FILE"

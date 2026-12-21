@@ -5,22 +5,22 @@ A modular, Cairo-rendered Conky desktop sidebar inspired by clean Rainmeter skin
 ## Features
 
 - **Clock & Date:** 24-hour ExtraLight display clock and uppercase date.
-- **System Info:** Hostname, OS version, Linux kernel version, and pending APT/Flatpak updates count.
+- **System Info:** Hostname, OS version, Linux kernel version, and pending updates count (APT/Mint, rpm-ostree/Bazzite, DNF, Arch `checkupdates`, Zypper, and Flatpak).
 - **CPU:** Live usage percentage + 80-sample smooth area sparkline with vertical gradient fill.
 - **RAM:** Accurate `/proc/meminfo` used/total GB + shaded blue bar.
 - **Storage:** Auto-detected mounted drives plus custom mounts (e.g. `/mnt/media` NAS share) with GB/TB formatting and thin progress bars.
 - **Network:** Live download/upload speeds (`/proc/net/dev`), ping latency, dual-stack local IPv4/IPv6, and cached external IPv4/IPv6.
 - **Now Playing:** MPRIS2 D-Bus integration (Spotify, browsers, VLC, etc.) with cached album art, truncated title/artist, duration, and progress bar.
 - **Weather & 7-Day Forecast:** IP-geolocation + US **National Weather Service** (`api.weather.gov`) station observations, 7-day forecast with iOS-style range bars, and severity-sorted active weather advisories (hidden when none are active; automatic Open-Meteo fallback outside the US).
-- **Dynamic Theme Matching (`auto_theme = true`, `sync_cinnamon_dock = true`):** Automatically reads your active panel/dock backdrop and theme accent at startup via `scripts/detect-theme.py` (and watches for live changes every 3s), syncing both Conky and `mint-dock@hilyxx` automatically (`local_config.lua` overrides take precedence). Built with a pluggable detector list ready for future GNOME/COSMIC backends.
+- **Dynamic Theme Matching (`auto_theme = true`, `sync_cinnamon_dock = true`):** Automatically reads your active panel/dock backdrop and theme accent at startup via `scripts/detect-theme.py` (and watches for live changes every 3s), supporting **KDE Plasma 5/6** (`kdeglobals`, `plasmarc`, and active Plasma desktop themes) and **Cinnamon** (also syncing `mint-dock@hilyxx` on Cinnamon; `local_config.lua` overrides take precedence). Built with a pluggable detector list ready for future GNOME/COSMIC backends.
 - *(Optional built-in widgets also available in `lua/widgets.lua`: `trash`, `volume`)*
 
 ## Requirements
 
-- `conky` (1.22+ built with `cairo`, `cairo_xlib`, `cairo_imlib2_helper`)
+- `conky` (1.22+ with `cairo`, `cairo_xlib`, `cairo_imlib2_helper` for X11/XWayland; **1.27+** with `wayland` + `conky_surface()` for native KDE Plasma Wayland `wlr-layer-shell` rendering)
 - `python3` (standard library only; uses `gi.repository.Gio` if installed, or `gdbus` CLI)
 - `wpctl` or `pactl` for audio volume
-- `Atkinson Hyperlegible Next` variable font (or adjust `fonts.conf` to your preferred font)
+- `Atkinson Hyperlegible Next` variable font (falls back cleanly to system sans-serif such as `Noto Sans` in ExtraLight/Light/Regular via `fonts.conf`)
 
 ## Quick Start
 
@@ -47,13 +47,14 @@ Edit `config.lua` (or create an untracked `local_config.lua` returning a partial
 - **Fixed weather city** (`weather_city = "Austin"` instead of IP auto-detection)
 - **Clock format** (`clock_24h = true` or `false`)
 
-### Cinnamon Wayland Note
+### Desktop Environment Notes (KDE Plasma & Cinnamon)
 
-Cinnamon's Muffin compositor does not implement `wlr-layer-shell`, so `conky.conf` runs Conky through XWayland (`out_to_x = true`, `out_to_wayland = false`) with ARGB transparency. If your compositor treats `own_window_type = 'desktop'` unexpectedly, change it to `'normal'` in `conky.conf` (keeping the existing `own_window_hints`).
+- **KDE Plasma (Wayland & X11):** On Plasma Wayland with Conky 1.27+ (supporting `wlr-layer-shell` and `conky_surface()`), `start.sh` automatically selects native Wayland (`output_backend = 'wayland'`, `own_window_type = 'desktop'`) pinned to your primary `kscreen-doctor` output with crisp fractional HiDPI scaling. On Plasma X11 (or older Conky 1.22), it falls back to X11/XWayland and automatically offsets `gap_y`/`gap_x` for top/right Plasma panels. Panel heights are read from `~/.config/plasma-org.kde.plasma.desktop-appletsrc` and `~/.config/plasmashellrc`, and colors live-sync from `~/.config/kdeglobals` and `~/.config/plasmarc`.
+- **Cinnamon (X11 & Wayland):** Cinnamon's Muffin compositor does not implement `wlr-layer-shell`, so `start.sh` automatically runs Conky through X11/XWayland (`out_to_x = true`, `out_to_wayland = false`, `own_window_type = 'normal'`) with ARGB transparency and existing `transparent-panels@germanfr` / `mint-dock@hilyxx` integration.
 
 ### Dynamic Resolution Resizing (Sunshine / Monitor Changes)
 
-The background collector polls `xrandr --current` every 3 seconds (debounced across 2 consecutive readings). When your display resolution changes — such as connecting or disconnecting via Sunshine/Moonlight — it automatically runs `./start.sh --fast` to resize Conky above the dock, and the Lua layout switches to compact vertical spacing when height is under `1060px` (e.g., 1080p streams).
+The background collector polls `kscreen-doctor -o` (on KDE Plasma) or `xrandr --current` every 3 seconds (debounced across 2 consecutive readings). When your display resolution or scaling changes — such as connecting or disconnecting via Sunshine/Moonlight — it automatically runs `./start.sh --fast` to resize Conky around active panels/docks, and the Lua layout switches to compact (`< 1060px`) or ultra-compact (`< 900px`) vertical spacing.
 
 ### Matching Cinnamon Panel & Mint Dock
 
