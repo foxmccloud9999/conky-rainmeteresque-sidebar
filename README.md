@@ -12,12 +12,12 @@ A modular, Cairo-rendered Conky desktop sidebar inspired by clean Rainmeter skin
 - **Network:** Live download/upload speeds (`/proc/net/dev`), ping latency, dual-stack local IPv4/IPv6, and cached external IPv4/IPv6.
 - **Now Playing:** MPRIS2 D-Bus integration (Spotify, browsers, VLC, etc.) with cached album art, truncated title/artist, duration, and progress bar.
 - **Weather & 7-Day Forecast:** IP-geolocation + US **National Weather Service** (`api.weather.gov`) station observations, 7-day forecast with iOS-style range bars, and severity-sorted active weather advisories (hidden when none are active; automatic Open-Meteo fallback outside the US).
-- **Dynamic Theme Matching (`auto_theme = true`, `sync_cinnamon_dock = true`, `sync_kde_panel = true`):** Automatically reads your active panel/dock backdrop and theme accent at startup via `scripts/detect-theme.py` (and watches for live changes every 3s), supporting **KDE Plasma 5/6** (`kdeglobals`, `plasmarc`, and active Plasma desktop themes, with a reversible `conky-sidebar-seamless` panel overlay matching exact color/transparency without blur, shadows, or 1px borders) and **Cinnamon** (also syncing `mint-dock@hilyxx` on Cinnamon; `local_config.lua` overrides take precedence). Built with a pluggable detector list ready for future GNOME/COSMIC backends.
+- **Dynamic Theme Matching (`auto_theme = true`, `sync_cinnamon_dock = true`, `sync_kde_panel = true`, `sync_cosmic_panel = true`):** Automatically reads your active panel/dock backdrop and theme accent at startup via `scripts/detect-theme.py` (and watches for live changes every 3s), supporting **KDE Plasma 5/6** (`kdeglobals`, `plasmarc`, and active Plasma desktop themes, with a reversible `conky-sidebar-seamless` panel overlay matching exact color/transparency without blur, shadows, or 1px borders), **COSMIC** (`CosmicTheme.Mode`, `CosmicTheme.{Dark,Light}`, and `CosmicPanel`, live-syncing Light/Dark/custom theme changes and reversible panel opacity/borderless seam), and **Cinnamon** (also syncing `mint-dock@hilyxx` on Cinnamon; `local_config.lua` overrides take precedence). Built with a pluggable detector list ready for future GNOME backends.
 - *(Optional built-in widgets also available in `lua/widgets.lua`: `trash`, `volume`)*
 
 ## Requirements
 
-- `conky` (1.22+ with `cairo`, `cairo_xlib`, `cairo_imlib2_helper` for X11/XWayland; **1.27+** with `wayland` + `conky_surface()` for native KDE Plasma Wayland `wlr-layer-shell` rendering)
+- `conky` (1.22+ with `cairo`, `cairo_xlib`, `cairo_imlib2_helper` for X11/XWayland; **1.27+** with `wayland` + `conky_surface()` for native KDE Plasma / COSMIC Wayland `wlr-layer-shell` rendering)
 - `python3` (standard library only; uses `gi.repository.Gio` if installed, or `gdbus` CLI)
 - `wpctl` or `pactl` for audio volume
 - `Atkinson Hyperlegible Next` variable font (falls back cleanly to system sans-serif such as `Noto Sans` in ExtraLight/Light/Regular via `fonts.conf`)
@@ -35,7 +35,7 @@ A modular, Cairo-rendered Conky desktop sidebar inspired by clean Rainmeter skin
 
 Edit `config.lua` (or create an untracked `local_config.lua` returning a partial override table) to customize:
 
-- **Automatic panel/theme color matching** (`auto_theme = true`, `sync_cinnamon_dock = true`, `sync_kde_panel = true`)
+- **Automatic panel/theme color matching** (`auto_theme = true`, `sync_cinnamon_dock = true`, `sync_kde_panel = true`, `sync_cosmic_panel = true`)
 - **Sidebar width, padding, and colors** (`colors.panel_bg`, `colors.accent`, etc. in `local_config.lua` override `auto_theme`)
 - **Widget order / visibility** (`widgets = { "clock", "cpu", ... }`)
 - **Extra / NAS mounts** (`extra_mounts = { "/mnt/media" }`)
@@ -47,14 +47,26 @@ Edit `config.lua` (or create an untracked `local_config.lua` returning a partial
 - **Fixed weather city** (`weather_city = "Austin"` instead of IP auto-detection)
 - **Clock format** (`clock_24h = true` or `false`)
 
-### Desktop Environment Notes (KDE Plasma & Cinnamon)
+### Desktop Environment Notes (KDE Plasma, COSMIC & Cinnamon)
 
 - **KDE Plasma (Wayland & X11):** On Plasma Wayland with Conky 1.27+ (supporting `wlr-layer-shell` and `conky_surface()`), `start.sh` automatically selects native Wayland (`output_backend = 'wayland'`, `own_window_type = 'desktop'`) pinned to your primary `kscreen-doctor` output with crisp fractional HiDPI scaling. On Plasma X11 (or older Conky 1.22), it falls back to X11/XWayland and automatically offsets `gap_y`/`gap_x` for top/right Plasma panels. Panel heights are read from `~/.config/plasma-org.kde.plasma.desktop-appletsrc` and `~/.config/plasmashellrc`, and colors live-sync from `~/.config/kdeglobals` and `~/.config/plasmarc`. With `sync_kde_panel = true`, a reversible user-level Plasma style overlay (`conky-sidebar-seamless`) matches the panel's exact color and opacity with blur, contrast, drop shadows, and 1px edge highlights disabled for a seamless transition.
+- **COSMIC (Wayland):** `cosmic-comp` implements `wlr-layer-shell`, so with Conky 1.27+ `start.sh` automatically selects native Wayland (`output_backend = 'wayland'`, `own_window_type = 'desktop'`) pinned to your primary `cosmic-randr` output with bottom-layer stacking (above wallpaper, behind normal windows). `start.sh` honors `CONKY_BIN` and auto-discovers a Conky 1.27+ binary in `~/.local/bin/conky`, `~/.local/bin/conky.AppImage`, or `~/Applications/conky*.AppImage` if the system `conky` is older. With legacy Conky 1.22 (which lacks `conky_surface()` on Wayland), `start.sh` falls back to XWayland with `own_window_type = 'utility'` (override-redirect) so the sidebar pins cleanly to the top-right without stealing focus or tiling — note that in `cosmic-comp`, XWayland override-redirect windows may float above normal windows, so Conky 1.27+ is recommended. Panel geometry and theme colors live-sync from `~/.config/cosmic/` (`CosmicPanel`, `CosmicTheme.Mode`, `CosmicTheme.{Dark,Light}`), including automatic Light/Dark switching.
 - **Cinnamon (X11 & Wayland):** Cinnamon's Muffin compositor does not implement `wlr-layer-shell`, so `start.sh` automatically runs Conky through X11/XWayland (`out_to_x = true`, `out_to_wayland = false`, `own_window_type = 'normal'`) with ARGB transparency and existing `transparent-panels@germanfr` / `mint-dock@hilyxx` integration.
 
 ### Dynamic Resolution Resizing (Sunshine / Monitor Changes)
 
-The background collector polls `kscreen-doctor -o` (on KDE Plasma) or `xrandr --current` every 3 seconds (debounced across 2 consecutive readings). When your display resolution or scaling changes — such as connecting or disconnecting via Sunshine/Moonlight — it automatically runs `./start.sh --fast` to resize Conky around active panels/docks, and the Lua layout switches to compact (`< 1060px`) or ultra-compact (`< 900px`) vertical spacing.
+The background collector polls `kscreen-doctor -o` (on KDE Plasma), `cosmic-randr list` (on COSMIC), or `xrandr --current` every 3 seconds (debounced across 2 consecutive readings). When your display resolution or scaling changes — such as connecting or disconnecting via Sunshine/Moonlight — it automatically runs `./start.sh --fast` to resize Conky around active panels/docks, and the Lua layout switches to compact (`< 1060px`) or ultra-compact (`< 900px`) vertical spacing.
+
+### Matching COSMIC Panel
+
+With `sync_cosmic_panel = true` (default), `start.sh` automatically matches COSMIC panel `opacity` and `border_width` to the sidebar, reversibly disables `frosted_panel` on v2 themes to avoid double-transparency and a blurred seam (mirroring KDE Plasma's `BlurBehindEffect=false`), and sets `background` to `Color((r, g, b))` only when `colors.panel_bg` is overridden in `local_config.lua` (otherwise COSMIC's native `ThemeDefault` stays active). Original values are saved to `~/.local/share/conky-rainmeteresque-sidebar/cosmic-panel-meta.json`. You can also manage it manually:
+
+```bash
+./scripts/sync-cosmic-theme.sh --apply    # Apply matching panel opacity/borderless seam
+./scripts/sync-cosmic-theme.sh --restore  # Restore original COSMIC panel settings
+```
+
+To keep syncing disabled across restarts, set `sync_cosmic_panel = false` in `local_config.lua`.
 
 ### Matching KDE Plasma Panel
 

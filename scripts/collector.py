@@ -1324,10 +1324,85 @@ def _detect_primary_resolution_kscreen() -> Optional[Tuple[int, int]]:
     return best[1] if best else None
 
 
+def _detect_primary_resolution_cosmic() -> Optional[Tuple[int, int]]:
+    if not shutil.which("cosmic-randr"):
+        return None
+    rc, out = run_cmd(["cosmic-randr", "list"], timeout=2.0)
+    if rc != 0 or not out:
+        return None
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", out)
+    best: Optional[Tuple[int, Tuple[int, int]]] = None
+    cur_enabled = False
+    cur_pos: Optional[Tuple[int, int]] = None
+    cur_scale = 1.0
+    cur_transform = "normal"
+    cur_xwl_primary = False
+    cur_res: Optional[Tuple[int, int]] = None
+
+    def flush() -> None:
+        nonlocal best
+        if cur_enabled and cur_res:
+            w, h = cur_res
+            if w > 200 and h > 200:
+                if "90" in cur_transform or "270" in cur_transform:
+                    w, h = h, w
+                sc = cur_scale if cur_scale > 0 else 1.0
+                log_res = (int(round(w / sc)), int(round(h / sc)))
+                if cur_xwl_primary:
+                    rank = 0
+                elif cur_pos == (0, 0):
+                    rank = 1
+                else:
+                    rank = 2
+                if best is None or rank < best[0]:
+                    best = (rank, log_res)
+
+    for raw_line in clean.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_hdr = re.match(r"^(\S+)\s+\((enabled|disabled)\)", line)
+        if m_hdr:
+            flush()
+            cur_enabled = m_hdr.group(2) == "enabled"
+            cur_pos = None
+            cur_scale = 1.0
+            cur_transform = "normal"
+            cur_xwl_primary = False
+            cur_res = None
+            continue
+        m_pos = re.match(r"^Position:\s*(-?\d+)\s*,\s*(-?\d+)", line)
+        if m_pos:
+            cur_pos = (int(m_pos.group(1)), int(m_pos.group(2)))
+            continue
+        m_sc = re.match(r"^Scale:\s*([0-9.]+)(%?)", line)
+        if m_sc:
+            val = float(m_sc.group(1))
+            cur_scale = (val / 100.0) if (m_sc.group(2) == "%" or val > 10.0) else val
+            continue
+        m_tr = re.match(r"^Transform:\s*(\S+)", line)
+        if m_tr:
+            cur_transform = m_tr.group(1).lower()
+            continue
+        m_xp = re.match(r"^Xwayland primary:\s*(true|false)", line, re.I)
+        if m_xp:
+            cur_xwl_primary = m_xp.group(1).lower() == "true"
+            continue
+        m_mode = re.search(r"\b(\d+)x(\d+)\s+@.*\(current\)", line)
+        if m_mode:
+            cur_res = (int(m_mode.group(1)), int(m_mode.group(2)))
+    flush()
+    return best[1] if best else None
+
+
 def detect_primary_resolution() -> Optional[Tuple[int, int]]:
     desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
     if "kde" in desktop or "plasma" in desktop or os.environ.get("KDE_FULL_SESSION", "").lower() == "true":
         res = _detect_primary_resolution_kscreen()
+        if res is not None:
+            return res
+    if "cosmic" in desktop:
+        res = _detect_primary_resolution_cosmic()
         if res is not None:
             return res
 
@@ -1367,6 +1442,7 @@ def main() -> int:
     parser.add_argument("--auto-theme", action="store_true")
     parser.add_argument("--sync-dock", action="store_true")
     parser.add_argument("--sync-kde-panel", action="store_true")
+    parser.add_argument("--sync-cosmic-panel", action="store_true")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
 
@@ -1510,6 +1586,7 @@ def main() -> int:
                             state_dir,
                             sync_dock=args.sync_dock,
                             sync_kde=args.sync_kde_panel,
+                            sync_cosmic=args.sync_cosmic_panel,
                         )
                         last_theme_sig = theme_mod.get_watch_signature()
                 except Exception:
@@ -1525,6 +1602,9 @@ def main() -> int:
                                 child_env = os.environ.copy()
                                 child_env.pop("CONKY_SIDEBAR_HEIGHT", None)
                                 child_env.pop("CONKY_XINERAMA_HEAD", None)
+                                child_env.pop("CONKY_GAP_X", None)
+                                child_env.pop("CONKY_GAP_Y", None)
+                                child_env.pop("CONKY_WAYLAND_OUTPUT", None)
                                 subprocess.Popen(
                                     [args.start_script, "--fast"],
                                     env=child_env,

@@ -50,11 +50,35 @@ mkdir -p "$STATE_DIR"
 
 DESKTOP_LOWER="$(printf '%s %s' "${XDG_CURRENT_DESKTOP:-}" "${XDG_SESSION_DESKTOP:-}" | tr '[:upper:]' '[:lower:]')"
 IS_KDE=0
+IS_COSMIC=0
 IS_CINNAMON=0
 if [[ "$DESKTOP_LOWER" == *kde* || "$DESKTOP_LOWER" == *plasma* || "${KDE_FULL_SESSION:-}" == "true" ]]; then
     IS_KDE=1
+elif [[ "$DESKTOP_LOWER" == *cosmic* ]]; then
+    IS_COSMIC=1
 elif [[ "$DESKTOP_LOWER" == *cinnamon* ]]; then
     IS_CINNAMON=1
+fi
+
+# Discover Conky binary: honor CONKY_BIN if set, otherwise prefer PATH `conky`.
+# If PATH `conky` is legacy (< 1.27, no `--doctor`), auto-discover a modern 1.27+
+# binary in common user locations so Wayland compositors (KDE/COSMIC) get native
+# wlr-layer-shell rendering when installed.
+CONKY_BIN="${CONKY_BIN:-conky}"
+DOCTOR_OUT="$("$CONKY_BIN" --doctor 2>/dev/null || true)"
+if [[ "$DOCTOR_OUT" != *"planned_backends="* && "$DOCTOR_OUT" != *"build.wayland="* ]]; then
+    if [[ "$CONKY_BIN" == "conky" ]]; then
+        for cand in "$HOME/.local/bin/conky" "$HOME/.local/bin/conky.AppImage" "$HOME"/Applications/conky*.AppImage; do
+            if [[ -f "$cand" && -x "$cand" ]]; then
+                cand_doc="$("$cand" --doctor 2>/dev/null || true)"
+                if [[ "$cand_doc" == *"planned_backends="* || "$cand_doc" == *"build.wayland="* ]]; then
+                    CONKY_BIN="$cand"
+                    DOCTOR_OUT="$cand_doc"
+                    break
+                fi
+            fi
+        done
+    fi
 fi
 
 # Probe Conky capabilities (modern Conky 1.27+ with --doctor & native Wayland wlr-layer-shell
@@ -64,7 +88,6 @@ CONKY_OUTPUT_BACKEND="${CONKY_OUTPUT_BACKEND:-}"
 CONKY_WINDOW_TYPE="${CONKY_WINDOW_TYPE:-}"
 
 if [[ -z "$CONKY_MODERN_CONFIG" || -z "$CONKY_OUTPUT_BACKEND" ]]; then
-    DOCTOR_OUT="$(conky --doctor 2>/dev/null || true)"
     if [[ "$DOCTOR_OUT" == *"planned_backends="* || "$DOCTOR_OUT" == *"build.wayland="* ]]; then
         : "${CONKY_MODERN_CONFIG:=1}"
         if [[ -z "$CONKY_OUTPUT_BACKEND" ]]; then
@@ -83,15 +106,21 @@ fi
 if [[ -z "$CONKY_WINDOW_TYPE" ]]; then
     if [[ "$CONKY_OUTPUT_BACKEND" == "wayland" ]]; then
         CONKY_WINDOW_TYPE="desktop"
+    elif [[ "$IS_COSMIC" -eq 1 ]]; then
+        CONKY_WINDOW_TYPE="utility"
     else
         CONKY_WINDOW_TYPE="normal"
     fi
 fi
 
+if [[ "$IS_COSMIC" -eq 1 && "$CONKY_MODERN_CONFIG" -eq 0 && "$CONKY_OUTPUT_BACKEND" != "wayland" ]]; then
+    echo "Note: legacy Conky (< 1.27) detected on COSMIC; running via XWayland 'utility' window (may float above normal windows). Install Conky 1.27+ (or set CONKY_BIN) for native Wayland wlr-layer-shell below-window layering." >&2
+fi
+
 # Detect primary monitor dimensions, output name / Xinerama head, and panel margins
-# for both KDE Plasma (5/6, Wayland & X11) and Cinnamon (X11 & Wayland/XWayland).
+# for KDE Plasma (5/6, Wayland & X11), COSMIC (Wayland), and Cinnamon (X11 & Wayland/XWayland).
 detect_geometry() {
-    python3 - "$IS_KDE" "$CONKY_OUTPUT_BACKEND" <<'PY'
+    python3 - "$IS_KDE" "$IS_COSMIC" "$CONKY_OUTPUT_BACKEND" <<'PY'
 import ast
 import json
 import os
@@ -102,7 +131,8 @@ import sys
 from pathlib import Path
 
 is_kde = sys.argv[1] == "1"
-backend = sys.argv[2]
+is_cosmic = sys.argv[2] == "1"
+backend = sys.argv[3]
 
 
 def run_out(cmd, timeout=2.0):
@@ -229,18 +259,119 @@ def detect_xrandr():
     return w, h, head
 
 
+def detect_cosmic_randr():
+    if not shutil.which("cosmic-randr"):
+        return None, None, ""
+    rc, out = run_out(["cosmic-randr", "list"], timeout=2.5)
+    if rc != 0 or not out:
+        return None, None, ""
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", out)
+    best = None  # (rank, log_w, log_h, name)
+    cur_name = ""
+    cur_enabled = False
+    cur_pos = None
+    cur_scale = 1.0
+    cur_transform = "normal"
+    cur_xwl_primary = False
+    cur_w = None
+    cur_h = None
+
+    def flush():
+        nonlocal best
+        if cur_enabled and cur_w and cur_h and cur_w > 200 and cur_h > 200:
+            w, h = cur_w, cur_h
+            if "90" in cur_transform or "270" in cur_transform:
+                w, h = h, w
+            sc = cur_scale if cur_scale > 0 else 1.0
+            log_w = int(round(w / sc))
+            log_h = int(round(h / sc))
+            if cur_xwl_primary:
+                rank = 0
+            elif cur_pos == (0, 0):
+                rank = 1
+            else:
+                rank = 2
+            cand = (rank, log_w, log_h, cur_name)
+            if best is None or cand[0] < best[0]:
+                best = cand
+
+    for raw in clean.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m_hdr = re.match(r"^(\S+)\s+\((enabled|disabled)\)", line)
+        if m_hdr:
+            flush()
+            cur_name = m_hdr.group(1)
+            cur_enabled = m_hdr.group(2) == "enabled"
+            cur_pos = None
+            cur_scale = 1.0
+            cur_transform = "normal"
+            cur_xwl_primary = False
+            cur_w = None
+            cur_h = None
+            continue
+        m_pos = re.match(r"^Position:\s*(-?\d+)\s*,\s*(-?\d+)", line)
+        if m_pos:
+            cur_pos = (int(m_pos.group(1)), int(m_pos.group(2)))
+            continue
+        m_sc = re.match(r"^Scale:\s*([0-9.]+)(%?)", line)
+        if m_sc:
+            val = float(m_sc.group(1))
+            cur_scale = (val / 100.0) if (m_sc.group(2) == "%" or val > 10.0) else val
+            continue
+        m_tr = re.match(r"^Transform:\s*(\S+)", line)
+        if m_tr:
+            cur_transform = m_tr.group(1).lower()
+            continue
+        m_xp = re.match(r"^Xwayland primary:\s*(true|false)", line, re.I)
+        if m_xp:
+            cur_xwl_primary = m_xp.group(1).lower() == "true"
+            continue
+        m_mode = re.search(r"\b(\d+)x(\d+)\s+@.*\(current\)", line)
+        if m_mode:
+            cur_w, cur_h = int(m_mode.group(1)), int(m_mode.group(2))
+    flush()
+    if best:
+        return best[1], best[2], best[3]
+    return None, None, ""
+
+
+def read_cosmic_key(app_id: str, key: str):
+    cfg_home = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "cosmic"
+    for root in (cfg_home, Path("/usr/share/cosmic")):
+        p = root / app_id / "v1" / key
+        if p.is_file():
+            try:
+                return p.read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                pass
+    return None
+
+
 screen_w, screen_h, wayland_out, primary_head = None, None, "", 0
 if is_kde:
     screen_w, screen_h, wayland_out = detect_kscreen()
     xr_w, xr_h, primary_head = detect_xrandr()
     if screen_w is None:
         screen_w, screen_h = xr_w, xr_h
+elif is_cosmic:
+    cr_w, cr_h, wayland_out = detect_cosmic_randr()
+    xr_w, xr_h, primary_head = detect_xrandr()
+    if backend == "wayland" and cr_w and cr_h:
+        screen_w, screen_h = cr_w, cr_h
+    elif xr_w and xr_h:
+        screen_w, screen_h = xr_w, xr_h
+    else:
+        screen_w, screen_h = cr_w, cr_h
 else:
     screen_w, screen_h, primary_head = detect_xrandr()
 
 top_reserved = 0
 bottom_reserved = 0
 right_reserved = 0
+top_non_excl = 0
+right_non_excl = 0
 
 if is_kde:
     cfg_home = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
@@ -288,6 +419,63 @@ if is_kde:
             bottom_reserved += thickness
         elif location == "6":
             right_reserved += thickness
+elif is_cosmic:
+    raw_entries = read_cosmic_key("com.system76.CosmicPanel", "entries") or ""
+    entries = re.findall(r'"([^"]+)"', raw_entries) or ["Panel", "Dock"]
+    size_map = {
+        "XS": 32,
+        "S": 40,
+        "M": 52,
+        "L": 64,
+        "XL": 80,
+    }
+    for entry in entries:
+        app_id = f"com.system76.CosmicPanel.{entry}"
+        out_val = (read_cosmic_key(app_id, "output") or "All").strip()
+        m_out = re.match(r'^Name\("([^"]+)"\)$', out_val)
+        if m_out and wayland_out and m_out.group(1) != wayland_out:
+            continue
+
+        autohide = (read_cosmic_key(app_id, "autohide") or "Never").strip()
+        if autohide not in ("Never", "None", ""):
+            continue
+
+        anchor = (read_cosmic_key(app_id, "anchor") or ("Bottom" if entry == "Dock" else "Top")).strip()
+        size_raw = (read_cosmic_key(app_id, "size") or "S").strip()
+        m_cust = re.match(r"^Custom\((\d+)\)$", size_raw)
+        if m_cust:
+            base_size = max(24, int(m_cust.group(1)) + 16)
+        else:
+            base_size = size_map.get(size_raw, 40)
+
+        pad = 0
+        pad_ov = (read_cosmic_key(app_id, "padding_override") or "None").strip()
+        m_pad_ov = re.match(r"^Some\((\d+)\)$", pad_ov)
+        if m_pad_ov:
+            pad = int(m_pad_ov.group(1))
+        else:
+            pad_raw = (read_cosmic_key(app_id, "padding") or "0").strip()
+            if pad_raw.isdigit():
+                pad = int(pad_raw)
+
+        anchor_gap = (read_cosmic_key(app_id, "anchor_gap") or "false").strip().lower() == "true"
+        margin_raw = (read_cosmic_key(app_id, "margin") or "0").strip()
+        margin = int(margin_raw) if margin_raw.isdigit() else 0
+        thickness = base_size + 2 * pad + (margin if anchor_gap else 0)
+
+        excl_raw = (read_cosmic_key(app_id, "exclusive_zone") or "true").strip().lower()
+        is_excl = excl_raw != "false"
+
+        if anchor == "Top":
+            top_reserved += thickness
+            if not is_excl:
+                top_non_excl += thickness
+        elif anchor == "Bottom":
+            bottom_reserved += thickness
+        elif anchor == "Right":
+            right_reserved += thickness
+            if not is_excl:
+                right_non_excl += thickness
 else:
     # Cinnamon panel & Mint Dock detection
     panel_total = 0
@@ -360,10 +548,13 @@ else:
     sidebar_height = 1036
 
 # On Wayland wlr-layer-shell (exclusive_zone=0), KWin anchors surfaces inside the
-# workarea already inset by panels, so gap_y/gap_x stay 0. On X11/XWayland, offset
-# top/right explicitly when KDE panels occupy those edges.
+# workarea already inset by panels, so gap_y/gap_x stay 0. On COSMIC Wayland, only
+# non-exclusive panels need explicit offsets. On X11/XWayland, offset top/right
+# explicitly when KDE or COSMIC panels occupy those edges.
 if os.environ.get("CONKY_GAP_Y", "").lstrip("-").isdigit():
     gap_y = int(os.environ["CONKY_GAP_Y"])
+elif is_cosmic:
+    gap_y = top_non_excl if backend == "wayland" else top_reserved
 elif is_kde and backend != "wayland":
     gap_y = top_reserved
 else:
@@ -371,6 +562,8 @@ else:
 
 if os.environ.get("CONKY_GAP_X", "").lstrip("-").isdigit():
     gap_x = int(os.environ["CONKY_GAP_X"])
+elif is_cosmic:
+    gap_x = right_non_excl if backend == "wayland" else right_reserved
 elif is_kde and backend != "wayland":
     gap_x = right_reserved
 else:
@@ -450,6 +643,7 @@ EXTRA_MOUNTS="$(read_lua_list extra_mounts)"
 AUTO_THEME="$(read_lua_opt auto_theme true)"
 SYNC_DOCK="$(read_lua_opt sync_cinnamon_dock true)"
 SYNC_KDE_PANEL="$(read_lua_opt sync_kde_panel true)"
+SYNC_COSMIC_PANEL="$(read_lua_opt sync_cosmic_panel true)"
 
 COLLECTOR_ARGS=(
     --state-dir "$STATE_DIR"
@@ -474,7 +668,11 @@ if [[ "$AUTO_THEME" == "true" ]]; then
         rm -f "$STATE_DIR/kde-panel-sync-paused"
         DETECT_ARGS+=(--sync-kde-panel)
         COLLECTOR_ARGS+=(--sync-kde-panel)
-    elif [[ "$SYNC_DOCK" == "true" && "$IS_KDE" -eq 0 ]]; then
+    elif [[ "$IS_COSMIC" -eq 1 && "$SYNC_COSMIC_PANEL" == "true" ]]; then
+        rm -f "$STATE_DIR/cosmic-panel-sync-paused"
+        DETECT_ARGS+=(--sync-cosmic-panel)
+        COLLECTOR_ARGS+=(--sync-cosmic-panel)
+    elif [[ "$SYNC_DOCK" == "true" && "$IS_KDE" -eq 0 && "$IS_COSMIC" -eq 0 ]]; then
         DETECT_ARGS+=(--sync-dock)
         COLLECTOR_ARGS+=(--sync-dock)
     fi
@@ -502,9 +700,9 @@ if [[ "$FOREGROUND" -eq 1 ]]; then
     python3 "$SCRIPT_DIR/scripts/collector.py" "${COLLECTOR_ARGS[@]}" --conky-pid "$$" >/dev/null 2>&1 &
     COLLECTOR_PID=$!
     echo "$COLLECTOR_PID" > "$STATE_DIR/collector.pid"
-    exec env "${CONKY_ENV[@]}" conky -c "$SCRIPT_DIR/conky.conf"
+    exec env "${CONKY_ENV[@]}" "$CONKY_BIN" -c "$SCRIPT_DIR/conky.conf"
 else
-    nohup env "${CONKY_ENV[@]}" conky -c "$SCRIPT_DIR/conky.conf" >"$STATE_DIR/conky.log" 2>&1 &
+    nohup env "${CONKY_ENV[@]}" "$CONKY_BIN" -c "$SCRIPT_DIR/conky.conf" >"$STATE_DIR/conky.log" 2>&1 &
     CONKY_PID=$!
     echo "$CONKY_PID" > "$STATE_DIR/conky.pid"
 

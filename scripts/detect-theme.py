@@ -6,9 +6,10 @@ harmonized high-legibility Conky palette, and atomically writes `theme.lua`
 into the runtime state directory.
 
 Currently implements Cinnamon (transparent-panels@germanfr, mint-dock@hilyxx,
-and active Cinnamon theme CSS) and KDE Plasma 5/6 (kdeglobals, plasmarc,
-and active Plasma desktop theme colors). Designed so future desktop backends
-(e.g. GNOME, COSMIC) can plug into `DETECTORS`.
+and active Cinnamon theme CSS), KDE Plasma 5/6 (kdeglobals, plasmarc,
+and active Plasma desktop theme colors), and COSMIC (CosmicTheme.Mode,
+CosmicTheme.{Dark,Light}, and CosmicPanel). Designed so future desktop
+backends (e.g. GNOME) can plug into `DETECTORS`.
 """
 
 from __future__ import annotations
@@ -596,9 +597,349 @@ def detect_kde() -> Optional[Dict[str, Any]]:
     }
 
 
-# Register DE detectors in priority order (future: detect_gnome, detect_cosmic, ...)
+COSMIC_PAUSE_SENTINEL_NAME = "cosmic-panel-sync-paused"
+
+
+def _is_cosmic_desktop() -> bool:
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    session = os.environ.get("XDG_SESSION_DESKTOP", "").lower()
+    return "cosmic" in desktop or "cosmic" in session
+
+
+def _cosmic_config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "cosmic"
+
+
+def _cosmic_system_dir() -> Path:
+    return Path("/usr/share/cosmic")
+
+
+def _cosmic_meta_path() -> Path:
+    data_home = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")))
+    return data_home / "conky-rainmeteresque-sidebar" / "cosmic-panel-meta.json"
+
+
+def _read_cosmic_meta() -> Dict[str, Any]:
+    meta_path = _cosmic_meta_path()
+    if not meta_path.is_file():
+        return {}
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.conky-tmp.{os.getpid()}")
+    tmp_path.write_text(text, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _read_cosmic_key(
+    app_id: str,
+    key: str,
+    versions: Tuple[str, ...] = ("v2", "v1"),
+) -> Optional[str]:
+    for root in (_cosmic_config_home(), _cosmic_system_dir()):
+        for ver in versions:
+            p = root / app_id / ver / key
+            if p.is_file():
+                try:
+                    return p.read_text(encoding="utf-8", errors="ignore").strip()
+                except OSError:
+                    pass
+    return None
+
+
+def _parse_cosmic_panel_entries() -> List[str]:
+    raw = _read_cosmic_key("com.system76.CosmicPanel", "entries", versions=("v1",)) or ""
+    entries = re.findall(r'"([^"]+)"', raw)
+    return entries or ["Panel", "Dock"]
+
+
+def _extract_cosmic_ron_field(ron_text: str, field: str) -> Optional[str]:
+    """Extract a top-level (depth-1) field value from a RON struct string."""
+    if not ron_text:
+        return None
+    n = len(ron_text)
+    i = 0
+    depth = 0
+    in_str = False
+    while i < n:
+        ch = ron_text[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and ron_text[i + 1] == "/":
+            nl = ron_text.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch in "([{":
+            depth += 1
+            i += 1
+            continue
+        if ch in ")]}":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 1 and (ch.isalpha() or ch == "_"):
+            start = i
+            while i < n and (ron_text[i].isalnum() or ron_text[i] == "_"):
+                i += 1
+            ident = ron_text[start:i]
+            j = i
+            while j < n and ron_text[j] in " \t\r\n":
+                j += 1
+            if j < n and ron_text[j] == ":":
+                j += 1
+                while j < n and ron_text[j] in " \t\r\n":
+                    j += 1
+                # Read value until ',' or closing delimiter at depth 0 relative to value start
+                val_start = j
+                v_depth = 0
+                v_str = False
+                while j < n:
+                    vc = ron_text[j]
+                    if v_str:
+                        if vc == "\\":
+                            j += 2
+                            continue
+                        if vc == '"':
+                            v_str = False
+                        j += 1
+                        continue
+                    if vc == '"':
+                        v_str = True
+                        j += 1
+                        continue
+                    if vc in "([{":
+                        v_depth += 1
+                        j += 1
+                        continue
+                    if vc in ")]}":
+                        if v_depth == 0:
+                            break
+                        v_depth -= 1
+                        j += 1
+                        continue
+                    if vc == "," and v_depth == 0:
+                        break
+                    j += 1
+                if ident == field:
+                    return ron_text[val_start:j].strip()
+                i = j
+                continue
+            continue
+        i += 1
+    return None
+
+
+def parse_cosmic_color(text: Optional[str]) -> Optional[RGBA]:
+    """Parse COSMIC hex strings, Some(...), RON Color((r,g,b)), or v1 RGB(A) structs."""
+    if not text:
+        return None
+    s = text.strip()
+    if not s or s.lower() == "none":
+        return None
+
+    m_some = re.match(r"^Some\((.*)\)$", s, re.S)
+    if m_some:
+        s = m_some.group(1).strip()
+
+    s_unq = s.strip('"\'')
+    c = parse_css_color(s_unq)
+    if c:
+        return c
+
+    # RON Color((r, g, b[, a])) or tuple (r, g, b[, a])
+    m_tup = re.match(
+        r"^(?:Color\s*\(\s*)?[\(\[]\s*([0-9.eE+-]+)\s*,\s*([0-9.eE+-]+)\s*,\s*([0-9.eE+-]+)(?:\s*,\s*([0-9.eE+-]+))?\s*,?\s*[\)\]]\s*\)?$",
+        s,
+        re.S,
+    )
+    if m_tup:
+        try:
+            r = clamp01(float(m_tup.group(1)))
+            g = clamp01(float(m_tup.group(2)))
+            b = clamp01(float(m_tup.group(3)))
+            a = clamp01(float(m_tup.group(4))) if m_tup.group(4) is not None else 1.0
+            return (r, g, b, a)
+        except ValueError:
+            return None
+
+    # COSMIC v1 RON struct: (red: 0.1, green: 0.12, blue: 0.15[, alpha: 1.0])
+    m_r = re.search(r"\bred\s*:\s*([0-9.eE+-]+)", s)
+    m_g = re.search(r"\bgreen\s*:\s*([0-9.eE+-]+)", s)
+    m_b = re.search(r"\bblue\s*:\s*([0-9.eE+-]+)", s)
+    if m_r and m_g and m_b:
+        try:
+            r = clamp01(float(m_r.group(1)))
+            g = clamp01(float(m_g.group(1)))
+            b = clamp01(float(m_b.group(1)))
+            m_a = re.search(r"\balpha\s*:\s*([0-9.eE+-]+)", s)
+            a = clamp01(float(m_a.group(1))) if m_a else 1.0
+            return (r, g, b, a)
+        except ValueError:
+            return None
+    return None
+
+
+def _get_cosmic_panel_original_key(
+    meta: Dict[str, Any],
+    entry: str,
+    key: str,
+) -> Optional[str]:
+    entry_meta = (meta.get("entries") or {}).get(entry) or {}
+    synced = entry_meta.get("synced") or {}
+    originals = entry_meta.get("originals") or {}
+    if synced.get(key) is not None and key in originals:
+        orig = originals[key]
+        if isinstance(orig, dict) and orig.get("existed"):
+            return str(orig.get("content") or "").strip()
+        return None
+    return _read_cosmic_key(f"com.system76.CosmicPanel.{entry}", key, versions=("v1",))
+
+
+def _get_cosmic_theme_original_key(
+    meta: Dict[str, Any],
+    variant: str,
+    key: str,
+) -> Optional[str]:
+    theme_meta = (meta.get("theme_overrides") or {}).get(variant) or {}
+    synced = theme_meta.get("synced") or {}
+    originals = theme_meta.get("originals") or {}
+    if synced.get(key) is not None and key in originals:
+        orig = originals[key]
+        if isinstance(orig, dict) and orig.get("existed"):
+            return str(orig.get("content") or "").strip()
+        return None
+    return _read_cosmic_key(f"com.system76.CosmicTheme.{variant}", key, versions=("v2", "v1"))
+
+
+def detect_cosmic() -> Optional[Dict[str, Any]]:
+    """Detect panel backdrop and accents from COSMIC desktop theme & panel configs."""
+    if not _is_cosmic_desktop():
+        return None
+
+    mode_raw = (_read_cosmic_key("com.system76.CosmicTheme.Mode", "is_dark", versions=("v1",)) or "true").lower()
+    is_dark = mode_raw != "false"
+
+    entries = _parse_cosmic_panel_entries()
+    primary_entry = "Panel" if "Panel" in entries else (entries[0] if entries else "Panel")
+    meta = _read_cosmic_meta()
+
+    orig_bg_raw = _get_cosmic_panel_original_key(meta, primary_entry, "background") or "ThemeDefault"
+    orig_op_raw = _get_cosmic_panel_original_key(meta, primary_entry, "opacity") or ""
+
+    bg_token = orig_bg_raw.strip()
+    if bg_token == "Dark":
+        use_dark = True
+    elif bg_token == "Light":
+        use_dark = False
+    else:
+        use_dark = is_dark
+
+    explicit_panel_bg: Optional[RGBA] = None
+    if bg_token.startswith("Color("):
+        explicit_panel_bg = parse_cosmic_color(bg_token)
+
+    try:
+        op_val = clamp01(float(orig_op_raw.strip())) if orig_op_raw.strip() else 1.0
+    except ValueError:
+        op_val = 1.0
+
+    variant = "Dark" if use_dark else "Light"
+    theme_app = f"com.system76.CosmicTheme.{variant}"
+    builder_app = f"{theme_app}.Builder"
+
+    orig_frosted_raw = _get_cosmic_theme_original_key(meta, variant, "frosted_panel") or "false"
+    orig_frosted = orig_frosted_raw.strip().lower() == "true"
+
+    target_panel_alpha: Optional[float] = None
+    if orig_frosted:
+        tb_ron = _read_cosmic_key(theme_app, "transparent_background", versions=("v2", "v1")) or ""
+        tb_color = parse_cosmic_color(_extract_cosmic_ron_field(tb_ron, "base"))
+        theme_alpha = tb_color[3] if (tb_color and 0.05 < tb_color[3] < 0.99) else 0.76
+        combined_alpha = clamp01(theme_alpha * op_val)
+        if 0.05 < combined_alpha < 0.95:
+            target_panel_alpha = combined_alpha
+    elif 0.05 < op_val < 0.95:
+        target_panel_alpha = op_val
+
+    raw_name = _read_cosmic_key(theme_app, "name", versions=("v2", "v1")) or ""
+    theme_name = raw_name.strip().strip('"\'') or f"COSMIC {variant}"
+
+    panel_bg: Optional[RGBA] = explicit_panel_bg
+    if panel_bg is None:
+        bg_ron = _read_cosmic_key(theme_app, "background", versions=("v2", "v1")) or ""
+        panel_bg = parse_cosmic_color(_extract_cosmic_ron_field(bg_ron, "base"))
+    if panel_bg is None:
+        builder_bg = _read_cosmic_key(builder_app, "bg_color", versions=("v2", "v1"))
+        panel_bg = parse_cosmic_color(builder_bg)
+    if panel_bg is None:
+        prim_ron = _read_cosmic_key(theme_app, "primary", versions=("v2", "v1")) or ""
+        panel_bg = parse_cosmic_color(_extract_cosmic_ron_field(prim_ron, "base"))
+    if panel_bg is None:
+        bundle_slug = "cosmic-dark" if use_dark else "cosmic-light"
+        bundle_raw = _read_cosmic_key(
+            f"com.system76.CosmicThemeBundle.{bundle_slug}.Theme",
+            "base",
+            versions=("v2", "v1"),
+        ) or ""
+        bundle_bg_struct = _extract_cosmic_ron_field(bundle_raw, "background") or ""
+        panel_bg = parse_cosmic_color(_extract_cosmic_ron_field(bundle_bg_struct, "base"))
+    if panel_bg is None:
+        panel_bg = parse_css_color("#1B1B1BFF" if use_dark else "#D7D7D7FF")
+
+    if panel_bg is not None:
+        if target_panel_alpha is not None:
+            panel_bg = (panel_bg[0], panel_bg[1], panel_bg[2], target_panel_alpha)
+        else:
+            panel_bg = (panel_bg[0], panel_bg[1], panel_bg[2], 1.0)
+
+    primary_accent: Optional[RGBA] = None
+    acc_ron = _read_cosmic_key(theme_app, "accent", versions=("v2", "v1")) or ""
+    primary_accent = parse_cosmic_color(_extract_cosmic_ron_field(acc_ron, "base"))
+    if primary_accent is None:
+        primary_accent = parse_cosmic_color(_read_cosmic_key(builder_app, "accent", versions=("v2", "v1")))
+    if primary_accent is None:
+        acc_btn_ron = _read_cosmic_key(theme_app, "accent_button", versions=("v2", "v1")) or ""
+        primary_accent = parse_cosmic_color(_extract_cosmic_ron_field(acc_btn_ron, "base"))
+    if primary_accent is None:
+        primary_accent = parse_css_color("#94EBEBFF" if use_dark else "#00525AFF")
+
+    secondary_accent: Optional[RGBA] = None
+    for wh_app in (theme_app, builder_app):
+        wh_raw = _read_cosmic_key(wh_app, "window_hint", versions=("v2", "v1")) or ""
+        if wh_raw.startswith("Some("):
+            cand = parse_cosmic_color(wh_raw)
+            if cand and primary_accent:
+                _, _, sat = colorsys.rgb_to_hls(cand[0], cand[1], cand[2])
+                if sat >= 0.15 and cand[:3] != primary_accent[:3]:
+                    secondary_accent = cand
+                    break
+
+    return {
+        "source": f"cosmic:{theme_name}",
+        "colors": derive_palette(panel_bg, primary_accent, secondary_accent),
+    }
+
+
+# Register DE detectors in priority order (future: detect_gnome, ...)
 DETECTORS: List[Callable[[], Optional[Dict[str, Any]]]] = [
     detect_kde,
+    detect_cosmic,
     detect_cinnamon,
 ]
 
@@ -622,6 +963,33 @@ def get_watch_signature() -> str:
         if local_cfg.is_file():
             watched.append(local_cfg)
         parts = [os.environ.get("XDG_CURRENT_DESKTOP", ""), raw_theme, base_theme]
+        for p in watched:
+            try:
+                st = p.stat()
+                parts.append(f"{p}:{st.st_mtime_ns}:{st.st_size}")
+            except OSError:
+                parts.append(f"{p}:missing")
+        return "|".join(parts)
+
+    if _is_cosmic_desktop():
+        cfg_home = _cosmic_config_home()
+        watched = [
+            cfg_home / "com.system76.CosmicTheme.Mode" / "v1" / "is_dark",
+            cfg_home / "com.system76.CosmicPanel" / "v1" / "entries",
+        ]
+        for variant in ("Dark", "Light"):
+            for ver in ("v2", "v1"):
+                for key in ("name", "background", "transparent_background", "frosted_panel", "accent", "window_hint"):
+                    watched.append(cfg_home / f"com.system76.CosmicTheme.{variant}" / ver / key)
+                for key in ("bg_color", "accent", "window_hint"):
+                    watched.append(cfg_home / f"com.system76.CosmicTheme.{variant}.Builder" / ver / key)
+        for entry in _parse_cosmic_panel_entries():
+            for key in ("background", "opacity", "anchor", "size", "autohide", "exclusive_zone"):
+                watched.append(cfg_home / f"com.system76.CosmicPanel.{entry}" / "v1" / key)
+        local_cfg = Path(__file__).resolve().parent.parent / "local_config.lua"
+        if local_cfg.is_file():
+            watched.append(local_cfg)
+        parts = [os.environ.get("XDG_CURRENT_DESKTOP", "")]
         for p in watched:
             try:
                 st = p.stat()
@@ -1191,10 +1559,229 @@ def restore_kde_panel(state_dir: Optional[Path] = None) -> Dict[str, Any]:
     return {"restored_theme": restore_theme, "removed_overlay": removed}
 
 
+def sync_cosmic_panel(
+    colors: Dict[str, List[float]],
+    state_dir: Optional[Path] = None,
+    project_dir: Optional[Path] = None,
+    ignore_pause: bool = False,
+) -> bool:
+    """Sync COSMIC panel opacity, border_width, and optional background override."""
+    if not _is_cosmic_desktop():
+        return False
+    if not ignore_pause and state_dir and (state_dir / COSMIC_PAUSE_SENTINEL_NAME).is_file():
+        return False
+
+    local_bg = _read_local_panel_bg_override(project_dir)
+    target_bg = local_bg or colors.get("panel_bg")
+    if not target_bg:
+        return False
+
+    r, g, b, a = _rgba_to_255(target_bg)
+    hex_color = f"#{r:02x}{g:02x}{b:02x}"
+    target_opacity = f"{clamp01(float(target_bg[3])):.2f}"
+    target_border = "0.0"
+    target_bg_str = (
+        f"Color(({float(local_bg[0]):.4f}, {float(local_bg[1]):.4f}, {float(local_bg[2]):.4f}))"
+        if local_bg
+        else None
+    )
+
+    meta = _read_cosmic_meta()
+    meta_entries: Dict[str, Any] = meta.get("entries") if isinstance(meta.get("entries"), dict) else {}
+    theme_overrides: Dict[str, Any] = (
+        meta.get("theme_overrides") if isinstance(meta.get("theme_overrides"), dict) else {}
+    )
+    entries = _parse_cosmic_panel_entries()
+    changed = False
+    meta_changed = False
+
+    # Reversibly disable frosted_panel on v2 themes so cosmic-panel does not compound
+    # transparent_background alpha with panel opacity or blur the seam across Conky.
+    for variant in ("Dark", "Light"):
+        theme_dir = _cosmic_config_home() / f"com.system76.CosmicTheme.{variant}" / "v2"
+        if not theme_dir.is_dir():
+            continue
+        t_meta = theme_overrides.get(variant) if isinstance(theme_overrides.get(variant), dict) else {}
+        t_orig = t_meta.get("originals") if isinstance(t_meta.get("originals"), dict) else {}
+        t_sync = t_meta.get("synced") if isinstance(t_meta.get("synced"), dict) else {}
+        fp_path = theme_dir / "frosted_panel"
+        if "frosted_panel" not in t_orig:
+            if fp_path.is_file():
+                try:
+                    t_orig["frosted_panel"] = {
+                        "existed": True,
+                        "content": fp_path.read_text(encoding="utf-8", errors="ignore"),
+                    }
+                except OSError:
+                    t_orig["frosted_panel"] = {"existed": False, "content": ""}
+            else:
+                t_orig["frosted_panel"] = {"existed": False, "content": ""}
+            meta_changed = True
+        cur_fp = fp_path.read_text(encoding="utf-8", errors="ignore").strip() if fp_path.is_file() else None
+        if cur_fp != "false":
+            _atomic_write_text(fp_path, "false")
+            changed = True
+        if t_sync.get("frosted_panel") != "false":
+            t_sync["frosted_panel"] = "false"
+            meta_changed = True
+        t_meta["originals"] = t_orig
+        t_meta["synced"] = t_sync
+        theme_overrides[variant] = t_meta
+
+    for entry in entries:
+        panel_dir = _cosmic_config_home() / f"com.system76.CosmicPanel.{entry}" / "v1"
+        panel_dir.mkdir(parents=True, exist_ok=True)
+
+        entry_meta = meta_entries.get(entry) if isinstance(meta_entries.get(entry), dict) else {}
+        originals = entry_meta.get("originals") if isinstance(entry_meta.get("originals"), dict) else {}
+        synced = entry_meta.get("synced") if isinstance(entry_meta.get("synced"), dict) else {}
+
+        for key in ("opacity", "background", "border_width"):
+            if key not in originals:
+                p = panel_dir / key
+                if p.is_file():
+                    try:
+                        originals[key] = {
+                            "existed": True,
+                            "content": p.read_text(encoding="utf-8", errors="ignore"),
+                        }
+                    except OSError:
+                        originals[key] = {"existed": False, "content": ""}
+                else:
+                    originals[key] = {"existed": False, "content": ""}
+                meta_changed = True
+
+        # opacity
+        op_path = panel_dir / "opacity"
+        cur_op = op_path.read_text(encoding="utf-8", errors="ignore").strip() if op_path.is_file() else None
+        if cur_op != target_opacity:
+            _atomic_write_text(op_path, target_opacity)
+            changed = True
+        if synced.get("opacity") != target_opacity:
+            synced["opacity"] = target_opacity
+            meta_changed = True
+
+        # border_width
+        bw_path = panel_dir / "border_width"
+        cur_bw = bw_path.read_text(encoding="utf-8", errors="ignore").strip() if bw_path.is_file() else None
+        if cur_bw != target_border:
+            _atomic_write_text(bw_path, target_border)
+            changed = True
+        if synced.get("border_width") != target_border:
+            synced["border_width"] = target_border
+            meta_changed = True
+
+        # background (only override when local_config.lua pins colors.panel_bg;
+        # otherwise restore original so COSMIC's native ThemeDefault remains active)
+        bg_path = panel_dir / "background"
+        if target_bg_str is not None:
+            cur_bg = bg_path.read_text(encoding="utf-8", errors="ignore").strip() if bg_path.is_file() else None
+            if cur_bg != target_bg_str:
+                _atomic_write_text(bg_path, target_bg_str)
+                changed = True
+            if synced.get("background") != target_bg_str:
+                synced["background"] = target_bg_str
+                meta_changed = True
+        elif synced.get("background") is not None:
+            orig_bg = originals.get("background") or {}
+            if orig_bg.get("existed"):
+                _atomic_write_text(bg_path, str(orig_bg.get("content") or ""))
+            elif bg_path.is_file():
+                try:
+                    bg_path.unlink()
+                except OSError:
+                    pass
+            synced["background"] = None
+            changed = True
+            meta_changed = True
+
+        entry_meta["originals"] = originals
+        entry_meta["synced"] = synced
+        meta_entries[entry] = entry_meta
+
+    new_meta = {
+        "entries": meta_entries,
+        "panel_bg_alpha": round(clamp01(float(target_bg[3])), 4),
+        "panel_bg_hex": hex_color,
+        "theme_overrides": theme_overrides,
+    }
+    if meta_changed or meta != new_meta:
+        _atomic_write_text(_cosmic_meta_path(), json.dumps(new_meta, indent=2, sort_keys=True) + "\n")
+
+    return changed
+
+
+def restore_cosmic_panel(state_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Pause COSMIC panel sync, restore original panel & theme keys, and remove metadata."""
+    if state_dir:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / COSMIC_PAUSE_SENTINEL_NAME).write_text("paused\n", encoding="utf-8")
+
+    meta = _read_cosmic_meta()
+    restored_entries: List[str] = []
+    restored_themes: List[str] = []
+    entries_meta = meta.get("entries") if isinstance(meta.get("entries"), dict) else {}
+    theme_overrides = meta.get("theme_overrides") if isinstance(meta.get("theme_overrides"), dict) else {}
+
+    for entry, info in entries_meta.items():
+        if not isinstance(info, dict):
+            continue
+        originals = info.get("originals") if isinstance(info.get("originals"), dict) else {}
+        panel_dir = _cosmic_config_home() / f"com.system76.CosmicPanel.{entry}" / "v1"
+        any_restored = False
+        for key, orig in originals.items():
+            if not isinstance(orig, dict):
+                continue
+            target = panel_dir / key
+            if orig.get("existed"):
+                _atomic_write_text(target, str(orig.get("content") or ""))
+                any_restored = True
+            elif target.is_file():
+                try:
+                    target.unlink()
+                    any_restored = True
+                except OSError:
+                    pass
+        if any_restored or originals:
+            restored_entries.append(entry)
+
+    for variant, info in theme_overrides.items():
+        if not isinstance(info, dict):
+            continue
+        originals = info.get("originals") if isinstance(info.get("originals"), dict) else {}
+        theme_dir = _cosmic_config_home() / f"com.system76.CosmicTheme.{variant}" / "v2"
+        any_restored = False
+        for key, orig in originals.items():
+            if not isinstance(orig, dict):
+                continue
+            target = theme_dir / key
+            if orig.get("existed"):
+                _atomic_write_text(target, str(orig.get("content") or ""))
+                any_restored = True
+            elif target.is_file():
+                try:
+                    target.unlink()
+                    any_restored = True
+                except OSError:
+                    pass
+        if any_restored or originals:
+            restored_themes.append(variant)
+
+    meta_path = _cosmic_meta_path()
+    if meta_path.is_file():
+        try:
+            meta_path.unlink()
+        except OSError:
+            pass
+
+    return {"restored_entries": restored_entries, "restored_themes": restored_themes}
+
+
 def detect_and_write(
     state_dir: Path,
     sync_dock: bool = False,
     sync_kde: bool = False,
+    sync_cosmic: bool = False,
 ) -> Optional[Dict[str, Any]]:
     payload = detect_theme()
     final_path = state_dir / "theme.lua"
@@ -1202,7 +1789,14 @@ def detect_and_write(
         write_theme_lua(state_dir, payload)
         if sync_kde and _is_kde_desktop():
             sync_kde_panel(payload["colors"], state_dir=state_dir)
-        elif sync_dock and not _is_kde_desktop() and not str(payload.get("source", "")).startswith("kde"):
+        elif sync_cosmic and _is_cosmic_desktop():
+            sync_cosmic_panel(payload["colors"], state_dir=state_dir)
+        elif (
+            sync_dock
+            and not _is_kde_desktop()
+            and not _is_cosmic_desktop()
+            and not str(payload.get("source", "")).startswith(("kde", "cosmic"))
+        ):
             sync_cinnamon_panel(payload["colors"])
             sync_cinnamon_dock(payload["colors"])
         return payload
@@ -1220,6 +1814,8 @@ def main() -> int:
     parser.add_argument("--sync-dock", action="store_true")
     parser.add_argument("--sync-kde-panel", action="store_true")
     parser.add_argument("--restore-kde-panel", action="store_true")
+    parser.add_argument("--sync-cosmic-panel", action="store_true")
+    parser.add_argument("--restore-cosmic-panel", action="store_true")
     parser.add_argument("--print", dest="print_json", action="store_true")
     args = parser.parse_args()
 
@@ -1232,10 +1828,20 @@ def main() -> int:
             print(f"Restored Plasma theme: {result['restored_theme']}")
         return 0
 
+    if args.restore_cosmic_panel:
+        result = restore_cosmic_panel(state_dir)
+        if args.print_json:
+            print(json.dumps(result, indent=2))
+        else:
+            entries = ", ".join(result["restored_entries"]) or "none"
+            print(f"Restored COSMIC panel settings for: {entries}")
+        return 0
+
     payload = detect_and_write(
         state_dir,
         sync_dock=args.sync_dock,
         sync_kde=args.sync_kde_panel,
+        sync_cosmic=args.sync_cosmic_panel,
     )
     if args.print_json:
         print(json.dumps(payload or {"source": None, "colors": {}}, indent=2))
