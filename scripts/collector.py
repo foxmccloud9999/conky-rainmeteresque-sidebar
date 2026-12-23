@@ -924,9 +924,16 @@ def shorten_condition(desc: str) -> str:
     s = (desc or "").strip()
     if not s:
         return "Clear"
+    s = re.sub(r"^unknown precipitation\s+and\s+", "", s, flags=re.I).strip()
+    if s.lower() == "unknown precipitation":
+        return "Precipitation"
     for sep in (" then ", " and Patchy "):
         if sep in s:
             s = s.split(sep, 1)[0].strip()
+    if len(s) > 22:
+        parts = re.split(r"\s+and\s+", s, maxsplit=1, flags=re.I)
+        if len(parts) == 2 and parts[0].strip():
+            s = parts[0].strip()
     return s
 
 

@@ -97,6 +97,42 @@ function M.draw_text_ellipsis(cr, x, y, max_w, text, font, size, color)
     cairo_show_text(cr, best)
 end
 
+-- Right-aligned text that shrinks down to min_size, then UTF-8 truncates with "…".
+function M.draw_text_right_fit(cr, right_x, y, max_w, text, font, size, color, min_size)
+    local s = text or ""
+    local sz = size or 12
+    local floor_sz = min_size or 9.5
+
+    while sz > floor_sz and M.text_width(cr, s, font, sz) > max_w do
+        sz = sz - 0.5
+    end
+
+    if M.text_width(cr, s, font, sz) <= max_w then
+        M.draw_text_right(cr, right_x, y, s, font, sz, color)
+        return
+    end
+
+    local chars = {}
+    for cp in s:gmatch("[\1-\127\194-\244][\128-\191]*") do
+        chars[#chars + 1] = cp
+    end
+
+    local lo, hi = 0, #chars
+    local best = "…"
+    while lo <= hi do
+        local mid = math.floor((lo + hi) / 2)
+        local candidate = table.concat(chars, "", 1, mid) .. "…"
+        if M.text_width(cr, candidate, font, sz) <= max_w then
+            best = candidate
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+
+    M.draw_text_right(cr, right_x, y, best, font, sz, color)
+end
+
 function M.draw_kv_row(cr, x, y, w, label, value, cfg, size, label_color, value_color)
     local sz = size or 12.5
     M.draw_text_left(cr, x, y, label, cfg.fonts.light, sz, label_color or cfg.colors.text_secondary)

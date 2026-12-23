@@ -209,12 +209,17 @@ function M.weather(cr, x, y, w, state, cfg, draw, icons)
     if wx.temp ~= nil then
         temp_str = string.format("%d°", math.floor(tonumber(wx.temp) + 0.5))
     end
-    draw.draw_text_left(cr, x + icon_size + 14, y + (cfg.ultra_compact and 29 or 32), temp_str, cfg.fonts.thin, cfg.ultra_compact and 32 or 36, cfg.colors.text_primary)
+    local temp_x = x + icon_size + 14
+    local temp_sz = cfg.ultra_compact and 32 or 36
+    draw.draw_text_left(cr, temp_x, y + (cfg.ultra_compact and 29 or 32), temp_str, cfg.fonts.thin, temp_sz, cfg.colors.text_primary)
+
+    local temp_w = draw.text_width(cr, temp_str, cfg.fonts.thin, temp_sz)
+    local right_max_w = math.max(48, w - (icon_size + 14 + temp_w + 10))
 
     local city = wx.city or "Locating…"
     local cond = wx.condition or "Fetching"
-    draw.draw_text_right(cr, x + w, y + (cfg.ultra_compact and 14 or 16), city, cfg.fonts.light, cfg.ultra_compact and 12 or 12.5, cfg.colors.text_secondary)
-    draw.draw_text_right(cr, x + w, y + (cfg.ultra_compact and 29 or 33), cond, cfg.fonts.light, cfg.ultra_compact and 11.5 or 12, cfg.colors.text_muted)
+    draw.draw_text_right_fit(cr, x + w, y + (cfg.ultra_compact and 14 or 16), right_max_w, city, cfg.fonts.light, cfg.ultra_compact and 12 or 12.5, cfg.colors.text_secondary, 9.5)
+    draw.draw_text_right_fit(cr, x + w, y + (cfg.ultra_compact and 29 or 33), right_max_w, cond, cfg.fonts.light, cfg.ultra_compact and 11.5 or 12, cfg.colors.text_muted, 9.5)
 
     local cur_y = y + icon_size
     local forecast = wx.forecast
