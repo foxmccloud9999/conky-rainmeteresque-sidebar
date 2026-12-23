@@ -10,7 +10,7 @@ local M = {
     section_gap = 22,
     show_panel_border = false,
 
-    -- Typography aliases (resolved via fonts.conf -> Atkinson Hyperlegible Next)
+    -- Typography aliases (resolved via runtime auto-generated fonts.conf -> system UI font, or static fonts.conf fallback)
     fonts = {
         thin = "SidebarThin",
         light = "SidebarLight",
@@ -61,6 +61,7 @@ local M = {
     max_alerts = 5,
     show_media_when_idle = true,
     auto_theme = true,        -- Automatically match active DE panel/dock/theme colors
+    auto_font = true,         -- Automatically match active DE system UI font
     sync_cinnamon_dock = true, -- Also keep mint-dock@hilyxx synced on theme change
     sync_kde_panel = true,     -- Sync KDE Plasma panel color, opacity & borderless seam via overlay Plasma style
     sync_cosmic_panel = true,  -- Sync COSMIC panel opacity/background for a seamless transition

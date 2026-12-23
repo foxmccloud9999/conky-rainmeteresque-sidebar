@@ -1440,6 +1440,7 @@ def main() -> int:
     parser.add_argument("--start-script", default="")
     parser.add_argument("--initial-height", type=int, default=0)
     parser.add_argument("--auto-theme", action="store_true")
+    parser.add_argument("--auto-font", action="store_true")
     parser.add_argument("--sync-dock", action="store_true")
     parser.add_argument("--sync-kde-panel", action="store_true")
     parser.add_argument("--sync-cosmic-panel", action="store_true")
@@ -1475,7 +1476,8 @@ def main() -> int:
     last_res_check = 0.0
     theme_mod = None
     last_theme_sig = ""
-    if args.auto_theme and not args.once:
+    baseline_font: Optional[str] = None
+    if (args.auto_theme or args.auto_font) and not args.once:
         try:
             import importlib.util as _ilu
             _tp = Path(__file__).resolve().parent / "detect-theme.py"
@@ -1486,6 +1488,8 @@ def main() -> int:
                     _sp.loader.exec_module(_tm)
                     theme_mod = _tm
                     last_theme_sig = theme_mod.get_watch_signature()
+                    if args.auto_font:
+                        baseline_font = theme_mod.detect_system_font()
         except Exception:
             theme_mod = None
     baseline_res: Optional[Tuple[int, int]] = (
@@ -1582,13 +1586,38 @@ def main() -> int:
                 try:
                     cur_sig = theme_mod.get_watch_signature()
                     if cur_sig != last_theme_sig:
-                        theme_mod.detect_and_write(
-                            state_dir,
-                            sync_dock=args.sync_dock,
-                            sync_kde=args.sync_kde_panel,
-                            sync_cosmic=args.sync_cosmic_panel,
-                        )
+                        if args.auto_theme:
+                            theme_mod.detect_and_write(
+                                state_dir,
+                                sync_dock=args.sync_dock,
+                                sync_kde=args.sync_kde_panel,
+                                sync_cosmic=args.sync_cosmic_panel,
+                                auto_font=args.auto_font,
+                            )
+                        elif args.auto_font:
+                            theme_mod.write_fonts_conf(state_dir, theme_mod.detect_system_font())
                         last_theme_sig = theme_mod.get_watch_signature()
+                        if args.auto_font and args.start_script:
+                            cur_font = theme_mod.detect_system_font()
+                            if baseline_font and cur_font != baseline_font:
+                                try:
+                                    child_env = os.environ.copy()
+                                    child_env.pop("CONKY_SIDEBAR_HEIGHT", None)
+                                    child_env.pop("CONKY_XINERAMA_HEAD", None)
+                                    child_env.pop("CONKY_GAP_X", None)
+                                    child_env.pop("CONKY_GAP_Y", None)
+                                    child_env.pop("CONKY_WAYLAND_OUTPUT", None)
+                                    subprocess.Popen(
+                                        [args.start_script, "--fast"],
+                                        env=child_env,
+                                        start_new_session=True,
+                                        stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                    )
+                                except Exception:
+                                    pass
+                                return 0
                 except Exception:
                     pass
             if args.start_script:

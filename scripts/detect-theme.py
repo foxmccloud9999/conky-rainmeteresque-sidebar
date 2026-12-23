@@ -25,6 +25,7 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -641,8 +642,10 @@ def _read_cosmic_key(
     app_id: str,
     key: str,
     versions: Tuple[str, ...] = ("v2", "v1"),
+    user_only: bool = False,
 ) -> Optional[str]:
-    for root in (_cosmic_config_home(), _cosmic_system_dir()):
+    roots = (_cosmic_config_home(),) if user_only else (_cosmic_config_home(), _cosmic_system_dir())
+    for root in roots:
         for ver in versions:
             p = root / app_id / ver / key
             if p.is_file():
@@ -936,6 +939,173 @@ def detect_cosmic() -> Optional[Dict[str, Any]]:
     }
 
 
+_PANGO_MODIFIER_WORDS = {
+    "regular",
+    "normal",
+    "book",
+    "roman",
+    "thin",
+    "hairline",
+    "extralight",
+    "extra-light",
+    "ultralight",
+    "ultra-light",
+    "light",
+    "semilight",
+    "semi-light",
+    "demilight",
+    "medium",
+    "semibold",
+    "semi-bold",
+    "demibold",
+    "demi-bold",
+    "bold",
+    "extrabold",
+    "extra-bold",
+    "ultrabold",
+    "ultra-bold",
+    "heavy",
+    "black",
+    "extrablack",
+    "italic",
+    "oblique",
+    "condensed",
+    "semicondensed",
+    "semi-condensed",
+    "expanded",
+    "narrow",
+    "wide",
+}
+
+
+def _parse_pango_font_family(raw: str) -> Optional[str]:
+    """Extract clean font family name from a Pango font description string."""
+    if not raw:
+        return None
+    s = raw.strip().strip("'\"")
+    if not s:
+        return None
+    # Strip trailing numeric point/pixel size
+    s = re.sub(r"\s+\d+(?:\.\d+)?$", "", s).strip()
+    if not s:
+        return None
+    parts = s.split()
+    while len(parts) > 1 and parts[-1].lower() in _PANGO_MODIFIER_WORDS:
+        parts.pop()
+    family = " ".join(parts).strip()
+    if not family:
+        return None
+    if family.lower() in ("sans", "sans-serif"):
+        return "sans-serif"
+    return family
+
+
+def _gsettings_get(schema: str, key: str) -> str:
+    if not shutil.which("gsettings"):
+        return ""
+    try:
+        out = subprocess.check_output(
+            ["gsettings", "get", schema, key],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        ).strip()
+        return out.strip("'\"")
+    except Exception:
+        return ""
+
+
+def _detect_cosmic_font() -> Optional[str]:
+    mode_raw = (_read_cosmic_key("com.system76.CosmicTheme.Mode", "is_dark", versions=("v1",)) or "true").lower()
+    variant = "Light" if mode_raw == "false" else "Dark"
+    candidates = (
+        (f"com.system76.CosmicTheme.{variant}", "font", ("v2", "v1")),
+        (f"com.system76.CosmicTheme.{variant}.Builder", "font", ("v2", "v1")),
+        ("com.system76.CosmicTk", "interface_font", ("v1",)),
+    )
+    for user_only in (True, False):
+        for app_id, key, versions in candidates:
+            raw = _read_cosmic_key(app_id, key, versions=versions, user_only=user_only)
+            if not raw:
+                continue
+            fam = _extract_cosmic_ron_field(raw, "family")
+            if fam:
+                fam_clean = fam.strip().strip('"\'')
+                if fam_clean:
+                    return fam_clean
+    return _parse_pango_font_family(_gsettings_get("org.gnome.desktop.interface", "font-name"))
+
+
+def _detect_kde_font() -> Optional[str]:
+    cfg_home = _kde_config_home()
+    kde_ini = _merge_kde_ini([cfg_home / "kdedefaults" / "kdeglobals", cfg_home / "kdeglobals"])
+    raw = (kde_ini.get("General") or {}).get("font", "").strip()
+    if raw:
+        fam = raw.split(",", 1)[0].strip()
+        if fam:
+            return fam
+    return None
+
+
+def _detect_cinnamon_font() -> Optional[str]:
+    for schema in ("org.cinnamon.desktop.interface", "org.gnome.desktop.interface"):
+        fam = _parse_pango_font_family(_gsettings_get(schema, "font-name"))
+        if fam:
+            return fam
+    return None
+
+
+def detect_system_font() -> str:
+    """Detect the active DE system UI font family, falling back to sans-serif."""
+    if _is_kde_desktop():
+        fam = _detect_kde_font()
+    elif _is_cosmic_desktop():
+        fam = _detect_cosmic_font()
+    else:
+        fam = _detect_cinnamon_font()
+    return fam or "sans-serif"
+
+
+def write_fonts_conf(state_dir: Path, font_family: str) -> Path:
+    """Atomically write runtime Fontconfig alias file mapping sidebar weights to font_family."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    esc = xml_escape(font_family or "sans-serif")
+    content = (
+        '<?xml version="1.0"?>\n'
+        '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n'
+        "<fontconfig>\n"
+        '  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>\n'
+        "\n"
+        '  <match target="pattern">\n'
+        '    <test qual="any" name="family"><string>SidebarThin</string></test>\n'
+        f'    <edit name="family" mode="assign" binding="strong"><string>{esc}</string></edit>\n'
+        '    <edit name="weight" mode="assign" binding="strong"><const>extralight</const></edit>\n'
+        "  </match>\n"
+        "\n"
+        '  <match target="pattern">\n'
+        '    <test qual="any" name="family"><string>SidebarLight</string></test>\n'
+        f'    <edit name="family" mode="assign" binding="strong"><string>{esc}</string></edit>\n'
+        '    <edit name="weight" mode="assign" binding="strong"><const>light</const></edit>\n'
+        "  </match>\n"
+        "\n"
+        '  <match target="pattern">\n'
+        '    <test qual="any" name="family"><string>SidebarRegular</string></test>\n'
+        f'    <edit name="family" mode="assign" binding="strong"><string>{esc}</string></edit>\n'
+        '    <edit name="weight" mode="assign" binding="strong"><const>regular</const></edit>\n'
+        "  </match>\n"
+        "</fontconfig>\n"
+    )
+    dest = state_dir / "fonts.conf"
+    if dest.is_file():
+        try:
+            if dest.read_text(encoding="utf-8", errors="ignore") == content:
+                return dest
+        except OSError:
+            pass
+    _atomic_write_text(dest, content)
+    return dest
+
+
 # Register DE detectors in priority order (future: detect_gnome, ...)
 DETECTORS: List[Callable[[], Optional[Dict[str, Any]]]] = [
     detect_kde,
@@ -976,12 +1146,13 @@ def get_watch_signature() -> str:
         watched = [
             cfg_home / "com.system76.CosmicTheme.Mode" / "v1" / "is_dark",
             cfg_home / "com.system76.CosmicPanel" / "v1" / "entries",
+            cfg_home / "com.system76.CosmicTk" / "v1" / "interface_font",
         ]
         for variant in ("Dark", "Light"):
             for ver in ("v2", "v1"):
-                for key in ("name", "background", "transparent_background", "frosted_panel", "accent", "window_hint"):
+                for key in ("name", "background", "transparent_background", "frosted_panel", "accent", "window_hint", "font"):
                     watched.append(cfg_home / f"com.system76.CosmicTheme.{variant}" / ver / key)
-                for key in ("bg_color", "accent", "window_hint"):
+                for key in ("bg_color", "accent", "window_hint", "font"):
                     watched.append(cfg_home / f"com.system76.CosmicTheme.{variant}.Builder" / ver / key)
         for entry in _parse_cosmic_panel_entries():
             for key in ("background", "opacity", "anchor", "size", "autohide", "exclusive_zone"):
@@ -1008,7 +1179,7 @@ def get_watch_signature() -> str:
     theme_css = _find_cinnamon_theme_css(theme_name)
     if theme_css:
         watched.append(theme_css)
-    parts = [os.environ.get("XDG_CURRENT_DESKTOP", ""), theme_name]
+    parts = [os.environ.get("XDG_CURRENT_DESKTOP", ""), theme_name, _detect_cinnamon_font() or ""]
     for p in watched:
         try:
             parts.append(f"{p}:{p.stat().st_mtime_ns}")
@@ -1033,8 +1204,11 @@ def write_theme_lua(state_dir: Path, payload: Dict[str, Any]) -> None:
         "-- Auto-generated by detect-theme.py; do not edit.",
         "return {",
         f'    source = "{payload["source"]}",',
-        "    colors = {",
     ]
+    if payload.get("font"):
+        font_esc = str(payload["font"]).replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'    font = "{font_esc}",')
+    lines.append("    colors = {")
     for k, rgba in payload["colors"].items():
         vals = ", ".join(f"{v:.4f}" for v in rgba)
         lines.append(f"        {k} = {{ {vals} }},")
@@ -1782,10 +1956,18 @@ def detect_and_write(
     sync_dock: bool = False,
     sync_kde: bool = False,
     sync_cosmic: bool = False,
+    auto_font: bool = True,
 ) -> Optional[Dict[str, Any]]:
+    font_family: Optional[str] = None
+    if auto_font:
+        font_family = detect_system_font()
+        write_fonts_conf(state_dir, font_family)
+
     payload = detect_theme()
     final_path = state_dir / "theme.lua"
     if payload:
+        if font_family:
+            payload["font"] = font_family
         write_theme_lua(state_dir, payload)
         if sync_kde and _is_kde_desktop():
             sync_kde_panel(payload["colors"], state_dir=state_dir)
@@ -1816,10 +1998,19 @@ def main() -> int:
     parser.add_argument("--restore-kde-panel", action="store_true")
     parser.add_argument("--sync-cosmic-panel", action="store_true")
     parser.add_argument("--restore-cosmic-panel", action="store_true")
+    parser.add_argument("--no-auto-font", action="store_true")
+    parser.add_argument("--font-only", action="store_true")
     parser.add_argument("--print", dest="print_json", action="store_true")
     args = parser.parse_args()
 
     state_dir = Path(args.state_dir)
+    if args.font_only:
+        font_family = detect_system_font()
+        write_fonts_conf(state_dir, font_family)
+        if args.print_json:
+            print(json.dumps({"font": font_family}, indent=2))
+        return 0
+
     if args.restore_kde_panel:
         result = restore_kde_panel(state_dir)
         if args.print_json:
@@ -1842,6 +2033,7 @@ def main() -> int:
         sync_dock=args.sync_dock,
         sync_kde=args.sync_kde_panel,
         sync_cosmic=args.sync_cosmic_panel,
+        auto_font=(not args.no_auto_font),
     )
     if args.print_json:
         print(json.dumps(payload or {"source": None, "colors": {}}, indent=2))

@@ -1,6 +1,6 @@
 # Conky Rainmeter-esque Sidebar
 
-A modular, Cairo-rendered Conky desktop sidebar inspired by clean Rainmeter skins, built for **Conky 1.22+** with **Atkinson Hyperlegible Next** typography and an asynchronous Python 3 data collector.
+A modular, Cairo-rendered Conky desktop sidebar inspired by clean Rainmeter skins, built for **Conky 1.22+** with automatic system UI font matching and an asynchronous Python 3 data collector.
 
 ## Features
 
@@ -12,7 +12,7 @@ A modular, Cairo-rendered Conky desktop sidebar inspired by clean Rainmeter skin
 - **Network:** Live download/upload speeds (`/proc/net/dev`), ping latency, dual-stack local IPv4/IPv6, and cached external IPv4/IPv6.
 - **Now Playing:** MPRIS2 D-Bus integration (Spotify, browsers, VLC, etc.) with cached album art, truncated title/artist, duration, and progress bar.
 - **Weather & 7-Day Forecast:** IP-geolocation + US **National Weather Service** (`api.weather.gov`) station observations, 7-day forecast with iOS-style range bars, and severity-sorted active weather advisories (hidden when none are active; automatic Open-Meteo fallback outside the US).
-- **Dynamic Theme Matching (`auto_theme = true`, `sync_cinnamon_dock = true`, `sync_kde_panel = true`, `sync_cosmic_panel = true`):** Automatically reads your active panel/dock backdrop and theme accent at startup via `scripts/detect-theme.py` (and watches for live changes every 3s), supporting **KDE Plasma 5/6** (`kdeglobals`, `plasmarc`, and active Plasma desktop themes, with a reversible `conky-sidebar-seamless` panel overlay matching exact color/transparency without blur, shadows, or 1px borders), **COSMIC** (`CosmicTheme.Mode`, `CosmicTheme.{Dark,Light}`, and `CosmicPanel`, live-syncing Light/Dark/custom theme changes and reversible panel opacity/borderless seam), and **Cinnamon** (also syncing `mint-dock@hilyxx` on Cinnamon; `local_config.lua` overrides take precedence). Built with a pluggable detector list ready for future GNOME backends.
+- **Dynamic Theme & Font Matching (`auto_theme = true`, `auto_font = true`, `sync_cinnamon_dock = true`, `sync_kde_panel = true`, `sync_cosmic_panel = true`):** Just run `./start.sh` — automatically detects your active desktop's system UI font (generating a runtime `fonts.conf` in ExtraLight/Light/Regular aliases and live-reloading on font changes) plus panel/dock backdrop and theme accent via `scripts/detect-theme.py` (watching for live changes every 3s), supporting **KDE Plasma 5/6** (`kdeglobals`, `plasmarc`, and active Plasma desktop themes, with a reversible `conky-sidebar-seamless` panel overlay matching exact color/transparency without blur, shadows, or 1px borders), **COSMIC** (`CosmicTheme.Mode`, `CosmicTheme.{Dark,Light}`, `CosmicTk`, and `CosmicPanel`, live-syncing Light/Dark/custom theme changes and reversible panel opacity/borderless seam), and **Cinnamon** (`org.cinnamon.desktop.interface` / `org.gnome.desktop.interface`, also syncing `mint-dock@hilyxx` on Cinnamon; `local_config.lua` overrides take precedence). Built with a pluggable detector list ready for future GNOME backends.
 - *(Optional built-in widgets also available in `lua/widgets.lua`: `trash`, `volume`)*
 
 ## Requirements
@@ -20,7 +20,7 @@ A modular, Cairo-rendered Conky desktop sidebar inspired by clean Rainmeter skin
 - `conky` (1.22+ with `cairo`, `cairo_xlib`, `cairo_imlib2_helper` for X11/XWayland; **1.27+** with `wayland` + `conky_surface()` for native KDE Plasma / COSMIC Wayland `wlr-layer-shell` rendering)
 - `python3` (standard library only; uses `gi.repository.Gio` if installed, or `gdbus` CLI)
 - `wpctl` or `pactl` for audio volume
-- `Atkinson Hyperlegible Next` variable font (falls back cleanly to system sans-serif such as `Noto Sans` in ExtraLight/Light/Regular via `fonts.conf`)
+- System UI font (auto-detected automatically on COSMIC, KDE Plasma, and Cinnamon via `auto_font = true`; falls back to `sans-serif`, or static `fonts.conf` when `auto_font = false`)
 
 ## Quick Start
 
@@ -35,7 +35,7 @@ A modular, Cairo-rendered Conky desktop sidebar inspired by clean Rainmeter skin
 
 Edit `config.lua` (or create an untracked `local_config.lua` returning a partial override table) to customize:
 
-- **Automatic panel/theme color matching** (`auto_theme = true`, `sync_cinnamon_dock = true`, `sync_kde_panel = true`, `sync_cosmic_panel = true`)
+- **Automatic panel/theme color & font matching** (`auto_theme = true`, `auto_font = true`, `sync_cinnamon_dock = true`, `sync_kde_panel = true`, `sync_cosmic_panel = true`)
 - **Sidebar width, padding, and colors** (`colors.panel_bg`, `colors.accent`, etc. in `local_config.lua` override `auto_theme`)
 - **Widget order / visibility** (`widgets = { "clock", "cpu", ... }`)
 - **Extra / NAS mounts** (`extra_mounts = { "/mnt/media" }`)

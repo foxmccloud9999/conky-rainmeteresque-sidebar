@@ -580,7 +580,6 @@ PY
 }
 
 export CONKY_SIDEBAR_DIR="$SCRIPT_DIR"
-export FONTCONFIG_FILE="$SCRIPT_DIR/fonts.conf"
 
 read -r SIDEBAR_HEIGHT GAP_X GAP_Y PRIMARY_HEAD WAYLAND_OUTPUT < <(detect_geometry)
 WAYLAND_OUTPUT="${WAYLAND_OUTPUT:-}"
@@ -641,6 +640,7 @@ PING_HOST="$(read_lua_opt ping_host 1.1.1.1)"
 MAX_DRIVES="$(read_lua_opt max_drives 4)"
 EXTRA_MOUNTS="$(read_lua_list extra_mounts)"
 AUTO_THEME="$(read_lua_opt auto_theme true)"
+AUTO_FONT="$(read_lua_opt auto_font true)"
 SYNC_DOCK="$(read_lua_opt sync_cinnamon_dock true)"
 SYNC_KDE_PANEL="$(read_lua_opt sync_kde_panel true)"
 SYNC_COSMIC_PANEL="$(read_lua_opt sync_cosmic_panel true)"
@@ -664,6 +664,11 @@ fi
 if [[ "$AUTO_THEME" == "true" ]]; then
     DETECT_ARGS=(--state-dir "$STATE_DIR")
     COLLECTOR_ARGS+=(--auto-theme)
+    if [[ "$AUTO_FONT" == "true" ]]; then
+        COLLECTOR_ARGS+=(--auto-font)
+    else
+        DETECT_ARGS+=(--no-auto-font)
+    fi
     if [[ "$IS_KDE" -eq 1 && "$SYNC_KDE_PANEL" == "true" ]]; then
         rm -f "$STATE_DIR/kde-panel-sync-paused"
         DETECT_ARGS+=(--sync-kde-panel)
@@ -677,6 +682,15 @@ if [[ "$AUTO_THEME" == "true" ]]; then
         COLLECTOR_ARGS+=(--sync-dock)
     fi
     python3 "$SCRIPT_DIR/scripts/detect-theme.py" "${DETECT_ARGS[@]}" >/dev/null 2>&1 || true
+elif [[ "$AUTO_FONT" == "true" ]]; then
+    COLLECTOR_ARGS+=(--auto-font)
+    python3 "$SCRIPT_DIR/scripts/detect-theme.py" --state-dir "$STATE_DIR" --font-only >/dev/null 2>&1 || true
+fi
+
+if [[ "$AUTO_FONT" == "true" && -f "$STATE_DIR/fonts.conf" ]]; then
+    export FONTCONFIG_FILE="$STATE_DIR/fonts.conf"
+else
+    export FONTCONFIG_FILE="$SCRIPT_DIR/fonts.conf"
 fi
 
 # Seed initial state before Conky starts (skipped on --fast if state.lua already exists)
