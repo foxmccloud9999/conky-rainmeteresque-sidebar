@@ -300,14 +300,75 @@ def collect_updates() -> Tuple[int, str]:
     return total, text
 
 
-def collect_disks(max_drives: int, extra_mounts: Optional[List[str]] = None) -> List[Dict[str, Any]]:
-    rc, out = run_cmd(
-        ["df", "-B1", "--output=source,size,used,target"],
+DISK_SKIP_TARGETS = ("/boot", "/boot/efi", "/boot/grub", "/efi", "/recovery", "/usr")
+DISK_SKIP_PREFIXES = (
+    "/snap",
+    "/var/snap",
+    "/var/lib/containers",
+    "/var/lib/docker",
+    "/var/lib/flatpak",
+    "/var/roothome",
+)
+DISK_SKIP_DEV_TOKENS = ("/dev/loop", "/dev/zram", "/dev/sr")
+
+
+def _unescape_mount_field(field: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+
+def _iter_local_block_mounts() -> List[Tuple[str, int, int, str]]:
+    mounts: List[Tuple[str, int, int, str]] = []
+    try:
+        with open("/proc/self/mounts", "r", encoding="utf-8", errors="ignore") as f:
+            raw_lines = f.readlines()
+    except OSError:
+        raw_lines = None
+
+    if raw_lines is not None:
+        for line in raw_lines:
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            src = _unescape_mount_field(parts[0])
+            target = _unescape_mount_field(parts[1])
+            if not src.startswith("/dev/"):
+                continue
+            if any(tok in src for tok in DISK_SKIP_DEV_TOKENS):
+                continue
+            if target in DISK_SKIP_TARGETS or target.startswith(DISK_SKIP_PREFIXES):
+                continue
+            try:
+                st = os.statvfs(target)
+            except OSError:
+                continue
+            frsize = st.f_frsize or st.f_bsize
+            total_b = st.f_blocks * frsize
+            used_b = max(0, (st.f_blocks - st.f_bfree) * frsize)
+            mounts.append((src, total_b, used_b, target))
+        return mounts
+
+    # Fallback if /proc/self/mounts cannot be read: parse stdout even if df exits non-zero
+    _, out = run_cmd(
+        ["df", "-l", "-B1", "--output=source,size,used,target"],
         timeout=2.0,
     )
-    if rc != 0 or not out:
+    if not out:
         return []
+    for line in out.splitlines()[1:]:
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        src, size_s, used_s, target = parts
+        try:
+            total_b = int(size_s)
+            used_b = int(used_s)
+        except ValueError:
+            continue
+        mounts.append((src, total_b, used_b, target))
+    return mounts
 
+
+def collect_disks(max_drives: int, extra_mounts: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     by_dev: Dict[str, Dict[str, Any]] = {}
     has_real_root = False
     gb = 1024.0 ** 3
@@ -327,30 +388,12 @@ def collect_disks(max_drives: int, extra_mounts: Optional[List[str]] = None) -> 
             return (9, len(target), target)
         return (5, len(target), target)
 
-    skip_prefixes = (
-        "/snap",
-        "/var/snap",
-        "/var/lib/containers",
-        "/var/lib/docker",
-        "/var/lib/flatpak",
-        "/var/roothome",
-    )
-
-    for line in out.splitlines()[1:]:
-        parts = line.split(None, 3)
-        if len(parts) < 4:
-            continue
-        src, size_s, used_s, target = parts
+    for src, total_b, used_b, target in _iter_local_block_mounts():
         if not src.startswith("/dev/"):
             continue
-        if any(tok in src for tok in ("/dev/loop", "/dev/zram", "/dev/sr")):
+        if any(tok in src for tok in DISK_SKIP_DEV_TOKENS):
             continue
-        if target in ("/boot", "/boot/efi", "/usr") or target.startswith(skip_prefixes):
-            continue
-        try:
-            total_b = int(size_s)
-            used_b = int(used_s)
-        except ValueError:
+        if target in DISK_SKIP_TARGETS or target.startswith(DISK_SKIP_PREFIXES):
             continue
         if total_b <= 0:
             continue
@@ -362,12 +405,17 @@ def collect_disks(max_drives: int, extra_mounts: Optional[List[str]] = None) -> 
         if target == "/":
             has_real_root = True
 
-        prev = by_dev.get(src)
+        try:
+            dev_key = os.path.realpath(src)
+        except OSError:
+            dev_key = src
+
+        prev = by_dev.get(dev_key)
         # Prefer canonical mountpoint when the same block device is bind-mounted
         if prev and mount_priority(prev["target"]) <= mount_priority(target):
             continue
 
-        by_dev[src] = {
+        by_dev[dev_key] = {
             "target": target,
             "used_gb": round(used_b / gb, 1),
             "total_gb": round(total_b / gb, 1),
@@ -411,22 +459,25 @@ def collect_disks(max_drives: int, extra_mounts: Optional[List[str]] = None) -> 
         )
 
     for mount_path in extra_mounts or []:
-        mp = mount_path.strip()
+        raw_mp = mount_path.strip()
+        if not raw_mp:
+            continue
+        mp = os.path.normpath(raw_mp)
         if not mp or mp in seen_targets:
             continue
         rc_m, out_m = run_cmd(
-            ["df", "-B1", "--output=source,size,used,target", mp],
+            ["df", "-B1", "--output=size,used,target", mp],
             timeout=2.0,
         )
         added = False
         if rc_m == 0 and out_m:
             lines_m = out_m.splitlines()[1:]
             if lines_m:
-                parts_m = lines_m[0].split(None, 3)
-                if len(parts_m) >= 4 and parts_m[3] == mp:
+                parts_m = lines_m[0].split(None, 2)
+                if len(parts_m) >= 3 and os.path.normpath(parts_m[2]) == mp:
                     try:
-                        total_b = int(parts_m[1])
-                        used_b = int(parts_m[2])
+                        total_b = int(parts_m[0])
+                        used_b = int(parts_m[1])
                         if total_b > 0:
                             result.append(
                                 {
